@@ -1,4 +1,4 @@
-name: Build Battlefront iOS v0.4.0
+name: Build Battlefront iOS v0.5.0
 
 on:
   workflow_dispatch:
@@ -29,7 +29,7 @@ jobs:
         run: |
           mkdir -p output
           {
-            echo 'Battlefront-iOS v0.4.0: engine, Metal scene and local BF1 ISO importer'
+            echo 'Battlefront-iOS v0.5.0: engine, Metal scene, BF1 ISO importer and BES1 static geometry preview'
             echo 'No original game data required or packaged.'
             git rev-parse HEAD
             uname -a
@@ -289,7 +289,7 @@ jobs:
                   Ok(())
               })();
               if let Err(e)=result { let _=fs::remove_dir_all(&stage); return Err(e); }
-              Ok(format!("{summary}\nExtraction complete: Assets/BF1-PS2\nRaw data only; map baking is not implemented yet."))
+              Ok(format!("{summary}\nExtraction complete: Assets/BF1-PS2\nRaw data ready. Use LOAD BESPIN for the static geometry preview."))
           }
           #[no_mangle]
           pub extern "C" fn openbf_import_disc(image: *const c_char, dest: *const c_char, report: *const c_char, extract: c_int, free: u64) -> c_int {
@@ -302,6 +302,132 @@ jobs:
               if fs::write(&paths[2],text).is_err() { return 4; }
               code
           }
+          // BF1-only experimental static geometry preview. No game data is bundled.
+          fn bespin_geometry(root: &Path, mesh: &Path, report: &Path) -> Result<String,String> {
+              use std::collections::{HashMap,HashSet};
+              use mungefs::{model::Model, world::World, entity::{EntityClass,GeomModel}};
+              let lvl=root.join("DATA/_LVL_PS2");
+              let mut stack=vec![lvl.clone()];
+              let mut found=Vec::new();
+              while let Some(dir)=stack.pop() {
+                  for e in fs::read_dir(&dir).map_err(|e|format!("{}: {e}",dir.display()))? {
+                      let e=e.map_err(|e|e.to_string())?;
+                      let ty=e.file_type().map_err(|e|e.to_string())?;
+                      if ty.is_dir() { stack.push(e.path()); }
+                      else if ty.is_file() && e.file_name().to_string_lossy().eq_ignore_ascii_case("BES1.LVL") {found.push(e.path());}
+                  }
+              }
+              found.sort();
+              if found.len()!=1 {return Err(format!("Expected one BES1.LVL under Assets/BF1-PS2; found {}. Import BF1 or check the extracted files.",found.len()));}
+              let map=&found[0];
+              let mut models=HashMap::<String,Model>::new();
+              let mut classes=HashMap::<String,EntityClass>::new();
+              let mut geoms=HashMap::<String,String>::new();
+              let mut worlds=Vec::<World>::new();
+              let mut notes=String::new();
+              let mut failures=0usize;
+              // Common is optional, and the map's own definitions take precedence.
+              let mut inputs=Vec::new();
+              for p in [lvl.join("COMMON.LVL"),lvl.join("COMMON/COMMON.LVL")] {if p.is_file(){inputs.push(p);}}
+              inputs.push(map.clone());
+              for p in inputs {
+                  let n=fs::metadata(&p).map_err(|e|e.to_string())?.len();
+                  if n>128*1024*1024 {return Err(format!("LVL too large for this preview: {}",p.display()));}
+                  let bytes=fs::read(&p).map_err(|e|e.to_string())?;
+                  let contents=mungefs::open(&bytes).and_then(mungefs::content_chunks).map_err(|e|format!("{}: {e}",p.display()))?;
+                  notes.push_str(&format!("{}: {} content chunks\n",p.display(),contents.len()));
+                  for c in contents {
+                      match &c.tag {
+                          b"modl" => match panic::catch_unwind(||Model::parse(&c)) {Ok(Ok(m))=>{models.insert(m.name.to_ascii_lowercase(),m);},_=>failures+=1},
+                          b"entc" => match panic::catch_unwind(||EntityClass::parse(&c)) {Ok(Ok(e))=>{classes.insert(e.name.to_ascii_lowercase(),e);},_=>failures+=1},
+                          b"gmod" => match panic::catch_unwind(||GeomModel::parse(&c)) {Ok(Ok(g))=>{if let Some(m)=g.best_model(){geoms.insert(g.name.to_ascii_lowercase(),m.to_ascii_lowercase());}},_=>failures+=1},
+                          b"wrld" if &p==map => match panic::catch_unwind(||World::parse(&c)) {Ok(Ok(w))=>worlds.push(w),_=>failures+=1},
+                          _=>{}
+                      }
+                  }
+              }
+              notes.push_str(&format!("{} worlds, {} models, {} classes, {} geometry aliases, {} parse failures\n",worlds.len(),models.len(),classes.len(),geoms.len(),failures));
+              // XFRM stores each local basis vector in a row; these become matrix columns.
+              let mut data=Vec::<[f32;16]>::new();
+              let mut missing=HashSet::<String>::new();
+              let mut placed=0usize;
+              let mut seen=HashSet::new();
+              let mut lo=[f32::INFINITY;3]; let mut hi=[f32::NEG_INFINITY;3];
+              let max_vertices=1_200_000usize; // <= 73.3 MiB of expanded vertex data
+              for w in &worlds {
+                  notes.push_str(&format!("World {}: {} instances\n",w.name,w.instances.len()));
+                  for i in &w.instances {
+                      // Repeated layer instances are deduplicated only if name/class/transform agree.
+                      let key=(i.name.to_ascii_lowercase(),i.class.to_ascii_lowercase(),i.transform.translation.map(f32::to_bits),i.transform.rotation.map(|v|v.map(f32::to_bits)));
+                      if !seen.insert(key) {continue;}
+                      let mut name=i.class.to_ascii_lowercase();
+                      let mut geom=None;
+                      for _ in 0..16 {
+                          let Some(e)=classes.get(&name) else {break;};
+                          if let Some(g)=e.geometry_name(){geom=Some(g.to_ascii_lowercase());break;}
+                          let next=e.base.to_ascii_lowercase(); if next==name {break;} name=next;
+                      }
+                      let g=geom.unwrap_or_else(||i.class.to_ascii_lowercase());
+                      let mn=geoms.get(&g).unwrap_or(&g);
+                      let Some(model)=models.get(mn) else {missing.insert(i.class.clone());continue;};
+                      if model.bone_space {continue;}
+                      let before=data.len();
+                      let tr=i.transform.translation; let rot=i.transform.rotation;
+                      let world_vec=|p:[f32;3]|-> [f32;3] {std::array::from_fn(|k|p[0]*rot[0][k]+p[1]*rot[1][k]+p[2]*rot[2][k])};
+                      if !tr.iter().chain(rot.iter().flatten()).all(|x|x.is_finite()){continue;}
+                      for seg in &model.segments {
+                          // Skip transparent overlays for the first opaque geometry pass.
+                          if seg.material_flags & 4 !=0 {continue;}
+                          for tri in &seg.triangles {
+                              if data.len()+3>max_vertices {return Err("Geometry exceeds preview memory budget; report needed for indexed rendering.".into());}
+                              let mut tmp=[[0f32;16];3]; let mut valid=true;
+                              for (j,&idx) in tri.iter().enumerate(){
+                                  let k=idx as usize;
+                                  let Some(&p)=seg.positions.get(k) else {valid=false;break;};
+                                  let p=world_vec(p); let p=std::array::from_fn::<_,3,_>(|a|p[a]+tr[a]);
+                                  if p.iter().any(|v|!v.is_finite()||v.abs()>1e6) {valid=false;break;}
+                                  let n=world_vec(seg.normals.get(k).copied().unwrap_or([0.,1.,0.]));
+                                  let n=if n.iter().all(|x|x.is_finite()) && n.iter().map(|x|x*x).sum::<f32>()>1e-8 {n}else{[0.,1.,0.]};
+                                  let col=seg.colors.as_ref().and_then(|c|c.get(k)).map(|c|[0.35+0.6*c[0] as f32/255.,0.35+0.6*c[1] as f32/255.,0.35+0.6*c[2] as f32/255.]).unwrap_or([0.72,0.76,0.80]);
+                                  tmp[j]=[p[0],p[1],p[2],1.,n[0],n[1],n[2],0.,0.5,0.5,0.,0.,col[0],col[1],col[2],1.];
+                              }
+                              if !valid {continue;}
+                              for v in tmp {for k in 0..3{lo[k]=lo[k].min(v[k]);hi[k]=hi[k].max(v[k]);} data.push(v);}
+                          }
+                      }
+                      if data.len()>before {placed+=1;}
+                  }
+              }
+              let mut missing:Vec<_>=missing.into_iter().collect();missing.sort();
+              notes.push_str(&format!("Placed objects: {placed}; triangles: {}; unresolved classes: {}\n",data.len()/3,missing.len()));
+              for name in missing.iter().take(100){notes.push_str(&format!("Unresolved: {name}\n"));}
+              fs::write(report,&notes).map_err(|e|e.to_string())?;
+              if data.is_empty(){return Err("No renderable static geometry resolved; see Logs/bespin-preview.txt".into());}
+              let span=(0..3).map(|k|hi[k]-lo[k]).fold(0f32,f32::max);
+              if !span.is_finite()||span<=0.001 {return Err("Invalid map bounds".into());}
+              let center=std::array::from_fn::<_,3,_>(|k|(hi[k]+lo[k])*0.5);
+              // Normalize the preview only, retaining proportions and all relative positions.
+              // This fits the working camera, not a simulation coordinate conversion.
+              let scale=20.0/span;
+              let tmp=mesh.with_extension("tmp");
+              let mut out=io::BufWriter::new(File::create(&tmp).map_err(|e|e.to_string())?);
+              for mut v in data {for k in 0..3{v[k]=(v[k]-center[k])*scale;}v[1]+=1.;for x in v{out.write_all(&x.to_le_bytes()).map_err(|e|e.to_string())?;}}
+              out.flush().map_err(|e|e.to_string())?;drop(out);
+              fs::rename(&tmp,mesh).map_err(|e|e.to_string())?;
+              Ok(format!("BES1 static geometry: {placed} placed objects; {} unresolved classes. Original meshes, preview materials only.\n{notes}",missing.len()))
+          }
+          #[no_mangle]
+          pub extern "C" fn openbf_bespin_preview(root:*const c_char, mesh:*const c_char, report:*const c_char)->c_int {
+              if root.is_null()||mesh.is_null()||report.is_null(){return 2;}
+              let paths=unsafe{[CStr::from_ptr(root),CStr::from_ptr(mesh),CStr::from_ptr(report)]};
+              let Ok(paths)=paths.iter().map(|p|p.to_str().map(PathBuf::from)).collect::<Result<Vec<_>,_>>() else{return 2;};
+              let _=fs::remove_file(&paths[1]);
+              let result=panic::catch_unwind(||bespin_geometry(&paths[0],&paths[1],&paths[2]));
+              let (code,text)=match result {Ok(Ok(s))=>(0,s),Ok(Err(e))=>(1,e),Err(_)=>(3,"Map decoder panicked".into())};
+              if code!=0 {let mut notes=fs::read_to_string(&paths[2]).unwrap_or_default();notes.push_str(&format!("\nERROR: {text}\n"));let _=fs::write(&paths[2],notes);let _=fs::remove_file(&paths[1]);}
+              else {let _=fs::write(&paths[2],text);}
+              code
+          }
           EOF
           cat > ios-probe/main.m <<'EOF'
           #import <UIKit/UIKit.h>
@@ -311,6 +437,7 @@ jobs:
           #import <stdint.h>
           extern int openbf_renderer_probe(const char *path);
           extern int openbf_import_disc(const char *, const char *, const char *, int, uint64_t);
+          extern int openbf_bespin_preview(const char *,const char *,const char *);
           static NSString *LogPath;
           static void Log(NSString *text) {
               NSLog(@"%@", text);
@@ -333,7 +460,7 @@ jobs:
                   NSLog(@"Cannot create Logs: %@", error); return NO;
               }
               LogPath = [[logs URLByAppendingPathComponent:@"startup.log"] path];
-              [@"Battlefront-iOS v0.4.0\n" writeToFile:LogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              [@"Battlefront-iOS v0.5.0\n" writeToFile:LogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
               BOOL ok = YES;
               for (NSString *name in @[@"ISOs", @"Assets", @"Saves", @"Mods", @"Textures", @"Settings"]) {
                   error = nil;
@@ -342,8 +469,8 @@ jobs:
                       Log([NSString stringWithFormat:@"Storage error %@: %@",name,error]); ok = NO;
                   }
               }
-              [@"Battlefront-iOS v0.4.0. Copy your original Battlefront (2004) USA PS2 ISO into ISOs.\n"
-                @"Open the app and tap IMPORT ISO. This version extracts raw assets only; map conversion is not implemented. Drag to orbit; pinch to zoom.\n"
+              [@"Battlefront-iOS v0.5.0. Copy your original Battlefront (2004) USA PS2 ISO into ISOs.\n"
+                @"Open the app and tap IMPORT ISO. Then tap LOAD BESPIN to decode the imported static geometry. Drag to orbit; pinch to zoom.\n"
                writeToURL:[docs URLByAppendingPathComponent:@"README.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
               Log(ok ? @"Storage initialized" : @"Storage partially initialized");
               return ok;
@@ -403,6 +530,12 @@ jobs:
           @property(nonatomic,strong) UILabel *stats;
           @property(nonatomic,strong) UIButton *testButton;
           @property(nonatomic,strong) UIButton *importButton;
+          @property(nonatomic,strong) UIButton *mapButton;
+          @property(nonatomic,strong) UILabel *sceneLabel;
+          @property(nonatomic,strong) id<MTLBuffer> mapMesh;
+          @property(nonatomic,strong) id<MTLTexture> mapTexture;
+          @property(nonatomic) NSUInteger mapCount;
+          @property(nonatomic) BOOL mapActive;
           @property(nonatomic) BOOL importing;
           @property(nonatomic,strong) UISegmentedControl *resolution;
           @property(nonatomic,strong) UISegmentedControl *frameCap;
@@ -500,7 +633,7 @@ jobs:
                   [self.metalView addGestureRecognizer:pan]; [self.metalView addGestureRecognizer:pinch];
                   Log([NSString stringWithFormat:@"Metal device: %@",device.name]);
               } else { self.status.text=@"Metal scene: FAIL · check Logs"; Log(@"Metal scene initialization failed"); }
-              UILabel *title=[self label:@"BATTLEFRONT / iOS   v0.4.0" size:15];
+              UILabel *title=[self label:@"BATTLEFRONT / iOS   v0.5.0" size:15];
               UILabel *sub=[self label:storage?@"3D TEST RANGE • STORAGE READY":@"3D TEST RANGE • CHECK STORAGE" size:10];
               sub.textColor=[UIColor colorWithRed:.61 green:.82 blue:.89 alpha:1];
               UIStackView *info=[[UIStackView alloc] initWithArrangedSubviews:@[title,sub,self.status,self.stats,self.rustStatus]];
@@ -511,6 +644,11 @@ jobs:
               self.importButton.translatesAutoresizingMaskIntoConstraints=NO;
               self.importButton.enabled=storage;
               [self.view addSubview:self.importButton];
+              self.mapButton=[self button:@"LOAD BESPIN" action:@selector(toggleBespin)];
+              self.mapButton.translatesAutoresizingMaskIntoConstraints=NO;
+              self.mapButton.enabled=storage && self.metalView!=nil;
+              [self.view addSubview:self.mapButton];
+              self.sceneLabel=sub;
               self.resolution=[self segments:@[@"50%",@"75%",@"100%"] selected:1 action:@selector(changeSettings)];
               self.frameCap=[self segments:@[@"30 FPS",@"60 FPS"] selected:0 action:@selector(changeSettings)];
               self.testButton=[self button:@"TEST OPENBF" action:@selector(runRust)];
@@ -526,6 +664,8 @@ jobs:
                   [info.trailingAnchor constraintLessThanOrEqualToAnchor:self.importButton.leadingAnchor constant:-8],
                   [self.importButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
                   [self.importButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10],
+                  [self.mapButton.topAnchor constraintEqualToAnchor:self.importButton.bottomAnchor constant:7],
+                  [self.mapButton.trailingAnchor constraintEqualToAnchor:self.importButton.trailingAnchor],
                   [controls.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor], [controls.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8],
                   [controls.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:8], [controls.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-8]]];
               self.resolution.enabled=(self.metalView!=nil); self.frameCap.enabled=(self.metalView!=nil);
@@ -546,12 +686,12 @@ jobs:
               [self resizeDrawable]; self.sampleStart=CACurrentMediaTime(); self.completedFrames=0;
               Log([NSString stringWithFormat:@"Settings: %.0f%% / %ld FPS target",self.renderScale*100,(long)self.metalView.preferredFramesPerSecond]);
           }
-          - (void)resetCamera { self.yaw=.65f; self.pitch=.43f; self.distance=16; }
+          - (void)resetCamera { self.yaw=.65f; self.pitch=self.mapActive?.70f:.43f; self.distance=self.mapActive?32:16; }
           - (void)pan:(UIPanGestureRecognizer *)g {
               CGPoint p=[g translationInView:self.metalView]; [g setTranslation:CGPointZero inView:self.metalView];
               self.yaw=remainderf(self.yaw-p.x*.008f,6.2831853f); self.pitch=fminf(1.35f,fmaxf(.12f,self.pitch+p.y*.006f));
           }
-          - (void)pinch:(UIPinchGestureRecognizer *)g { if(g.scale>0) self.distance=fminf(38,fmaxf(5,self.distance/g.scale)); g.scale=1; }
+          - (void)pinch:(UIPinchGestureRecognizer *)g { if(g.scale>0) self.distance=fminf(self.mapActive?70:38,fmaxf(self.mapActive?.8f:5,self.distance/g.scale)); g.scale=1; }
           - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other { return YES; }
           - (NSURL *)documentsURL {
               return [[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
@@ -583,7 +723,7 @@ jobs:
           }
           - (void)runImport:(NSURL *)image extract:(BOOL)extract {
               if (self.importing) return;
-              self.importing=YES; self.importButton.enabled=NO;
+              self.importing=YES; self.importButton.enabled=NO; self.mapButton.enabled=NO;
               self.testButton.enabled=NO; self.metalView.paused=YES;
               [self.importButton setTitle:extract?@"EXTRACTING…":@"SCANNING…" forState:UIControlStateNormal];
               NSURL *docs=[self documentsURL];
@@ -599,7 +739,7 @@ jobs:
                   if (!detail.length) detail=[NSString stringWithFormat:@"Importer returned %d; no report available.",result];
                   Log([NSString stringWithFormat:@"ISO %@ (%d): %@",extract?@"extract":@"scan",result,detail]);
                   dispatch_async(dispatch_get_main_queue(),^{
-                      self.importing=NO; self.importButton.enabled=YES; self.testButton.enabled=YES;
+                      self.importing=NO; self.importButton.enabled=YES; self.testButton.enabled=YES; self.mapButton.enabled=(self.metalView!=nil);
                       [self.importButton setTitle:@"IMPORT ISO" forState:UIControlStateNormal];
                       [UIApplication sharedApplication].idleTimerDisabled=NO;
                       self.metalView.paused=NO; self.sampleStart=CACurrentMediaTime(); self.completedFrames=0;
@@ -611,14 +751,69 @@ jobs:
                   });
               });
           }
+          - (void)toggleBespin {
+              if (self.importing || !self.testButton.enabled || !self.metalView) return;
+              if (self.mapActive) {
+                  self.mapActive=NO; self.mapMesh=nil; self.mapTexture=nil; self.mapCount=0;
+                  self.sceneLabel.text=@"3D TEST RANGE • STORAGE READY";
+                  self.status.text=@"Metal 3D scene: PASS";
+                  [self.mapButton setTitle:@"LOAD BESPIN" forState:UIControlStateNormal];
+                  self.metalView.clearColor=MTLClearColorMake(.075,.12,.18,1);
+                  [self resetCamera]; return;
+              }
+              NSURL *docs=[self documentsURL];
+              NSURL *root=[docs URLByAppendingPathComponent:@"Assets/BF1-PS2" isDirectory:YES];
+              NSURL *report=[docs URLByAppendingPathComponent:@"Logs/bespin-preview.txt"];
+              NSURL *mesh=[docs URLByAppendingPathComponent:@"Assets/bespin-preview.bin"];
+              if (![NSFileManager.defaultManager fileExistsAtPath:root.path]) {
+                  [self showImportMessage:@"BF1 assets missing" detail:@"Import your existing BF1 ISO first, or keep the Assets/BF1-PS2 folder from v0.4.0."]; return;
+              }
+              [NSFileManager.defaultManager removeItemAtURL:report error:nil];
+              self.importing=YES; self.mapButton.enabled=NO; self.importButton.enabled=NO; self.testButton.enabled=NO;
+              self.metalView.paused=YES; UIApplication.sharedApplication.idleTimerDisabled=YES;
+              [self.mapButton setTitle:@"DECODING BES1…" forState:UIControlStateNormal];
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                  int rc=openbf_bespin_preview(root.fileSystemRepresentation,mesh.fileSystemRepresentation,report.fileSystemRepresentation);
+                  NSString *detail=[NSString stringWithContentsOfURL:report encoding:NSUTF8StringEncoding error:nil];
+                  NSData *data=rc==0?[NSData dataWithContentsOfURL:mesh options:NSDataReadingMappedIfSafe error:nil]:nil;
+                  id<MTLBuffer> buffer=nil; id<MTLTexture> white=nil;
+                  if(data.length && data.length%(3*sizeof(TestVertex))==0 && data.length<=1200000*sizeof(TestVertex)) {
+                      id<MTLDevice> device=self.metalView.device;
+                      buffer=[device newBufferWithBytes:data.bytes length:data.length options:MTLResourceStorageModeShared];
+                      MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
+                      td.storageMode=MTLStorageModeShared; td.usage=MTLTextureUsageShaderRead;
+                      white=[device newTextureWithDescriptor:td];
+                      uint8_t rgba[4]={255,255,255,255};
+                      [white replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:rgba bytesPerRow:4];
+                  }
+                  NSUInteger count=data.length/sizeof(TestVertex);
+                  [NSFileManager.defaultManager removeItemAtURL:mesh error:nil];
+                  dispatch_async(dispatch_get_main_queue(),^{
+                      self.importing=NO; self.mapButton.enabled=YES; self.importButton.enabled=YES; self.testButton.enabled=YES;
+                      UIApplication.sharedApplication.idleTimerDisabled=NO; self.metalView.paused=NO;
+                      self.sampleStart=CACurrentMediaTime(); self.completedFrames=0;
+                      if(rc!=0||!buffer||!white) {
+                          [self.mapButton setTitle:@"LOAD BESPIN" forState:UIControlStateNormal];
+                          Log([NSString stringWithFormat:@"BES1 failed: %d",rc]);
+                          [self showImportMessage:@"Bespin preview failed" detail:@"The test range is still available. Open Files > Battlefront-iOS > Logs > bespin-preview.txt for decoder details."];return;
+                      }
+                      self.mapMesh=buffer; self.mapTexture=white; self.mapCount=count; self.mapActive=YES;
+                      self.metalView.clearColor=MTLClearColorMake(.52,.63,.75,1);
+                      self.sceneLabel.text=@"BESPIN: PLATFORMS • GEOMETRY PREVIEW";
+                      self.status.text=[NSString stringWithFormat:@"BES1: %lu triangles",(unsigned long)count/3];
+                      [self.mapButton setTitle:@"TEST RANGE" forState:UIControlStateNormal];
+                      [self resetCamera]; Log([NSString stringWithFormat:@"BES1 GPU mesh: %lu vertices; %@",(unsigned long)count,detail?:@""]);
+                  });
+              });
+          }
           - (void)runRust {
               if (self.importing) return;
               if (!LogPath) { self.rustStatus.text=@"OpenBF: storage unavailable"; return; }
-              self.testButton.enabled=NO; self.importButton.enabled=NO; self.rustStatus.text=@"OpenBF: testing…";
+              self.testButton.enabled=NO; self.importButton.enabled=NO; self.mapButton.enabled=NO; self.rustStatus.text=@"OpenBF: testing…";
               NSString *path=[LogPath copy];
               dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
                   int result=openbf_renderer_probe(path.UTF8String);
-                  dispatch_async(dispatch_get_main_queue(),^{ self.rustStatus.text=result==0?@"OpenBF headless: PASS":[NSString stringWithFormat:@"OpenBF: FAIL (%d)",result]; self.testButton.enabled=YES; self.importButton.enabled=(LogPath!=nil); });
+                  dispatch_async(dispatch_get_main_queue(),^{ self.rustStatus.text=result==0?@"OpenBF headless: PASS":[NSString stringWithFormat:@"OpenBF: FAIL (%d)",result]; self.testButton.enabled=YES; self.importButton.enabled=(LogPath!=nil); self.mapButton.enabled=(LogPath!=nil && self.metalView!=nil); });
               });
           }
           - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size { }
@@ -631,8 +826,8 @@ jobs:
               id<MTLCommandBuffer> cmd=[self.queue commandBuffer]; if (!cmd) return;
               id<MTLRenderCommandEncoder> enc=[cmd renderCommandEncoderWithDescriptor:pass]; if (!enc) return;
               [enc setRenderPipelineState:self.pipeline]; [enc setDepthStencilState:self.depth]; [enc setCullMode:MTLCullModeNone];
-              [enc setVertexBuffer:self.mesh offset:0 atIndex:0]; [enc setVertexBytes:&m length:sizeof(m) atIndex:1];
-              [enc setFragmentTexture:self.texture atIndex:0]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertexCount]; [enc endEncoding];
+              [enc setVertexBuffer:(self.mapActive?self.mapMesh:self.mesh) offset:0 atIndex:0]; [enc setVertexBytes:&m length:sizeof(m) atIndex:1];
+              [enc setFragmentTexture:(self.mapActive?self.mapTexture:self.texture) atIndex:0]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(self.mapActive?self.mapCount:vertexCount)]; [enc endEncoding];
               [cmd presentDrawable:drawable];
               [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
                   BOOL ok=done.status==MTLCommandBufferStatusCompleted; double ms=(done.GPUEndTime-done.GPUStartTime)*1000.;
@@ -742,7 +937,7 @@ jobs:
           info = dict(CFBundleExecutable='Battlefront-iOS', CFBundleIdentifier='com.openbf.battlefrontios',
                       CFBundleName='Battlefront-iOS', CFBundleDisplayName='Battlefront-iOS',
                       CFBundlePackageType='APPL', CFBundleInfoDictionaryVersion='6.0',
-                      CFBundleVersion='40', CFBundleShortVersionString='0.4.0', MinimumOSVersion='15.0',
+                      CFBundleVersion='50', CFBundleShortVersionString='0.5.0', MinimumOSVersion='15.0',
                       LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2], CFBundleSupportedPlatforms=['iPhoneOS'],
                       UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
                       UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -760,20 +955,20 @@ jobs:
           test -s Payload/Battlefront-iOS.app/scene.metal
           if [[ -f LICENSE ]]; then cp LICENSE Payload/Battlefront-iOS.app/LICENSE-OpenBF.txt; fi
           chmod +x Payload/Battlefront-iOS.app/Battlefront-iOS
-          zip -qry Battlefront-iOS-v0.4.0.ipa Payload
-          unzip -t Battlefront-iOS-v0.4.0.ipa
+          zip -qry Battlefront-iOS-v0.5.0.ipa Payload
+          unzip -t Battlefront-iOS-v0.5.0.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Battlefront-iOS-IPA-v0.4.0
-          path: Battlefront-iOS-v0.4.0.ipa
+          name: Battlefront-iOS-IPA-v0.5.0
+          path: Battlefront-iOS-v0.5.0.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Battlefront-iOS-v0.4.0-Diagnostics
+          name: Battlefront-iOS-v0.5.0-Diagnostics
           path: output/
           if-no-files-found: warn
