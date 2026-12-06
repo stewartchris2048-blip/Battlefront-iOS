@@ -1,0 +1,177 @@
+name: Build Battlefront iOS v0.1.0
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ios-probe:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_TARGET_DIR: ${{ github.workspace }}/build-ios
+      IPHONEOS_DEPLOYMENT_TARGET: '15.0'
+      RUST_BACKTRACE: '1'
+
+    steps:
+      - name: Checkout OpenBF source
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Initialize diagnostics
+        shell: bash
+        run: |
+          mkdir -p output
+          {
+            echo 'Battlefront-iOS v0.1.0: source-only compiler probe'
+            echo 'No original game data required or packaged.'
+            git rev-parse HEAD
+            uname -a
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+          } 2>&1 | tee output/environment.txt
+          test -f engine/Cargo.toml
+          test -f engine/Cargo.lock
+
+      - name: Install Rust and iPhone target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-apple-ios --toolchain stable
+          rustc +stable -Vv | tee -a output/environment.txt
+          cargo +stable -V | tee -a output/environment.txt
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          CLANG=$(xcrun --sdk iphoneos --find clang)
+          CLANGXX=$(xcrun --sdk iphoneos --find clang++)
+          AR=$(xcrun --sdk iphoneos --find ar)
+          {
+            echo "SDKROOT=$SDK"
+            echo "CARGO_TARGET_AARCH64_APPLE_IOS_LINKER=$CLANG"
+            echo "CC_aarch64_apple_ios=$CLANG"
+            echo "CXX_aarch64_apple_ios=$CLANGXX"
+            echo "AR_aarch64_apple_ios=$AR"
+          } >> "$GITHUB_ENV"
+
+      - name: Inspect workspace
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable metadata --manifest-path engine/Cargo.toml --locked --no-deps --format-version 1 > output/workspace.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          metadata = json.loads(Path('output/workspace.json').read_text())
+          packages = {p['name']: p for p in metadata['packages']}
+          required = {'core', 'manifest', 'mungefs', 'pak', 'render', 'input', 'audio', 'ui', 'game', 'bake'}
+          missing = required - packages.keys()
+          if missing:
+              raise SystemExit(f'Unexpected workspace layout; missing: {sorted(missing)}')
+          for name, package in sorted(packages.items()):
+              print(name, ', '.join(t['name'] for t in package['targets']))
+          PY
+
+      - name: Compile independent engine components
+        shell: bash
+        run: |
+          set -uo pipefail
+          printf 'stage\tresult\n' > output/status.tsv
+          probe() {
+            local name="$1"
+            shift
+            echo "::group::$name"
+            "$@" 2>&1 | tee "output/$name.log"
+            local rc=$?
+            echo '::endgroup::'
+            printf '%s\t%s\n' "$name" "$rc" >> output/status.tsv
+            if [[ "$rc" != 0 ]]; then
+              echo "::warning::$name failed with exit $rc; see diagnostics"
+            fi
+          }
+          common=(+stable build --manifest-path engine/Cargo.toml --locked --target aarch64-apple-ios --release --lib)
+          probe asset_parsers cargo "${common[@]}" -p mungefs -p manifest -p pak
+          probe simulation cargo "${common[@]}" -p core
+          probe rendering cargo "${common[@]}" -p render
+          probe audio cargo "${common[@]}" -p audio
+          probe input cargo "${common[@]}" -p input
+          probe interface cargo "${common[@]}" -p ui
+          probe game_check cargo +stable check --manifest-path engine/Cargo.toml --locked --target aarch64-apple-ios --release -p game --bin game
+          if grep -q $'^game_check\t0$' output/status.tsv; then
+            probe game_link cargo +stable build --manifest-path engine/Cargo.toml --locked --target aarch64-apple-ios --release -p game --bin game
+          else
+            printf 'game_link\tSKIPPED\n' >> output/status.tsv
+          fi
+          cat output/status.tsv
+
+      - name: Verify linked executable if present
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          BIN="$CARGO_TARGET_DIR/aarch64-apple-ios/release/game"
+          if [[ ! -s "$BIN" ]]; then
+            echo 'No linked game executable was produced.' | tee output/binary.txt
+            exit 0
+          fi
+          {
+            file "$BIN"
+            lipo -archs "$BIN"
+            xcrun vtool -show-build "$BIN"
+            otool -L "$BIN"
+          } 2>&1 | tee output/binary.txt
+          test "$(lipo -archs "$BIN")" = arm64
+          xcrun vtool -show-build "$BIN" | grep -Eiq 'platform[[:space:]]+IOS[[:space:]]*$'
+          echo 'Verified ARM64 device executable.' | tee -a output/binary.txt
+
+      - name: Summarize build results
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '## Battlefront-iOS v0.1.0'
+            echo 'Source-only compilation; no ISO conversion or IPA packaging.'
+            echo ''
+            echo '| Stage | Result |'
+            echo '| --- | --- |'
+            if [[ -f output/status.tsv ]]; then
+              tail -n +2 output/status.tsv | while IFS=$'\t' read -r stage rc; do
+                case "$rc" in
+                  0) result=PASS ;;
+                  SKIPPED) result=SKIPPED ;;
+                  *) result="FAIL ($rc)" ;;
+                esac
+                echo "| $stage | $result |"
+              done
+            else
+              echo '| Setup | FAILED before probes |'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload diagnostic report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Battlefront-iOS-v0.1.0-Diagnostics
+          path: output/
+          if-no-files-found: warn
+
+      - name: Require successful engine compilation and link
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          rows = dict(line.split('\t', 1) for line in Path('output/status.tsv').read_text().splitlines()[1:])
+          required = ['asset_parsers', 'simulation', 'rendering', 'audio', 'input', 'interface', 'game_check', 'game_link']
+          failed = [f'{name}: {rows.get(name, "MISSING")}' for name in required if rows.get(name) != '0']
+          if failed:
+              raise SystemExit('Unresolved iOS compatibility: ' + ', '.join(failed))
+          print('All source-only compiler probes passed.')
+          PY
+          test -s "$CARGO_TARGET_DIR/aarch64-apple-ios/release/game"
