@@ -1,4 +1,4 @@
-name: Build Battlefront iOS v0.1.0
+name: Build Battlefront iOS v0.2.0
 
 on:
   workflow_dispatch:
@@ -9,7 +9,7 @@ permissions:
 jobs:
   ios-probe:
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       CARGO_TERM_COLOR: never
       CARGO_TARGET_DIR: ${{ github.workspace }}/build-ios
@@ -28,7 +28,7 @@ jobs:
         run: |
           mkdir -p output
           {
-            echo 'Battlefront-iOS v0.1.0: source-only compiler probe'
+            echo 'Battlefront-iOS v0.2.0: engine and native launch probe'
             echo 'No original game data required or packaged.'
             git rev-parse HEAD
             uname -a
@@ -129,39 +129,7 @@ jobs:
           xcrun vtool -show-build "$BIN" | grep -Eiq 'platform[[:space:]]+IOS[[:space:]]*$'
           echo 'Verified ARM64 device executable.' | tee -a output/binary.txt
 
-      - name: Summarize build results
-        if: always()
-        shell: bash
-        run: |
-          {
-            echo '## Battlefront-iOS v0.1.0'
-            echo 'Source-only compilation; no ISO conversion or IPA packaging.'
-            echo ''
-            echo '| Stage | Result |'
-            echo '| --- | --- |'
-            if [[ -f output/status.tsv ]]; then
-              tail -n +2 output/status.tsv | while IFS=$'\t' read -r stage rc; do
-                case "$rc" in
-                  0) result=PASS ;;
-                  SKIPPED) result=SKIPPED ;;
-                  *) result="FAIL ($rc)" ;;
-                esac
-                echo "| $stage | $result |"
-              done
-            else
-              echo '| Setup | FAILED before probes |'
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload diagnostic report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: Battlefront-iOS-v0.1.0-Diagnostics
-          path: output/
-          if-no-files-found: warn
-
-      - name: Require successful engine compilation and link
+      - name: Require engine compilation success
         shell: bash
         run: |
           set -euo pipefail
@@ -169,9 +137,346 @@ jobs:
           from pathlib import Path
           rows = dict(line.split('\t', 1) for line in Path('output/status.tsv').read_text().splitlines()[1:])
           required = ['asset_parsers', 'simulation', 'rendering', 'audio', 'input', 'interface', 'game_check', 'game_link']
-          failed = [f'{name}: {rows.get(name, "MISSING")}' for name in required if rows.get(name) != '0']
-          if failed:
-              raise SystemExit('Unresolved iOS compatibility: ' + ', '.join(failed))
-          print('All source-only compiler probes passed.')
+          bad = [k for k in required if rows.get(k) != '0']
+          if bad: raise SystemExit('Engine compilation failed: ' + ', '.join(bad))
           PY
           test -s "$CARGO_TARGET_DIR/aarch64-apple-ios/release/game"
+
+      - name: Create native iOS launch and Rust renderer probes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p engine/crates/ios_boot/src ios-probe
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('engine/Cargo.toml')
+          t = p.read_text()
+          anchor = 'members = ['
+          assert t.count(anchor) == 1
+          assert '"crates/ios_boot"' not in t
+          p.write_text(t.replace(anchor, anchor + '\n    "crates/ios_boot",', 1))
+          PY
+          cat > engine/crates/ios_boot/Cargo.toml <<'EOF'
+          [package]
+          name = "ios_boot"
+          version.workspace = true
+          edition.workspace = true
+          license.workspace = true
+
+          [lib]
+          crate-type = ["staticlib"]
+
+          [dependencies]
+          render = { path = "../render" }
+          EOF
+          cat > engine/crates/ios_boot/src/lib.rs <<'EOF'
+          use std::{ffi::CStr, fs::OpenOptions, io::Write, os::raw::{c_char, c_int}, panic};
+
+          fn log(path: &str, message: &str) {
+              if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+                  let _ = writeln!(f, "{message}");
+              }
+          }
+
+          // Called once at a time from the native shell, with a valid UTF-8 path.
+          #[no_mangle]
+          pub extern "C" fn openbf_renderer_probe(path: *const c_char) -> c_int {
+              if path.is_null() { return 2; }
+              let path = match unsafe { CStr::from_ptr(path) }.to_str() {
+                  Ok(p) => p.to_owned(), Err(_) => return 2,
+              };
+              log(&path, "Rust: starting OpenBF headless renderer (64x64)");
+              let result = panic::catch_unwind(|| {
+                  match render::Renderer::new_headless(64, 64) {
+                      Ok(renderer) => {
+                          let info = renderer.adapter_info();
+                          log(&path, &format!("Rust: adapter = {} / {:?}", info.name, info.backend));
+                          log(&path, "Rust: OpenBF renderer initialization succeeded");
+                          drop(renderer);
+                          0
+                      }
+                      Err(e) => { log(&path, &format!("Rust: renderer error: {e}")); 1 }
+                  }
+              });
+              match result {
+                  Ok(code) => code,
+                  Err(payload) => {
+                      let detail = payload.downcast_ref::<String>().map(String::as_str)
+                          .or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("unknown panic");
+                      log(&path, &format!("Rust: panic: {detail}"));
+                      3
+                  }
+              }
+          }
+          EOF
+          cat > ios-probe/main.m <<'EOF'
+          #import <UIKit/UIKit.h>
+          #import <Metal/Metal.h>
+          #import <MetalKit/MetalKit.h>
+
+          extern int openbf_renderer_probe(const char *path);
+          static NSString *LogPath;
+          static void Log(NSString *text) {
+              NSLog(@"%@", text);
+              if (!LogPath) return;
+              @synchronized (NSFileManager.class) {
+                  NSData *data = [[text stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+                  NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:LogPath];
+                  if (!file) { [data writeToFile:LogPath atomically:YES]; return; }
+                  @try { [file seekToEndOfFile]; [file writeData:data]; } @catch (NSException *e) { NSLog(@"Log error: %@", e); }
+                  [file closeFile];
+              }
+          }
+          static BOOL PrepareStorage(void) {
+              NSFileManager *fm = NSFileManager.defaultManager;
+              NSURL *docs = [[fm URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+              if (!docs) return NO;
+              NSError *error = nil;
+              NSURL *logs = [docs URLByAppendingPathComponent:@"Logs" isDirectory:YES];
+              if (![fm createDirectoryAtURL:logs withIntermediateDirectories:YES attributes:nil error:&error]) {
+                  NSLog(@"Cannot create Logs: %@", error); return NO;
+              }
+              LogPath = [[logs URLByAppendingPathComponent:@"startup.log"] path];
+              [@"Battlefront-iOS v0.2.0\n" writeToFile:LogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              BOOL ok = YES;
+              for (NSString *name in @[@"ISOs", @"Assets", @"Saves", @"Mods", @"Textures", @"Settings"]) {
+                  error = nil;
+                  if (![fm createDirectoryAtURL:[docs URLByAppendingPathComponent:name isDirectory:YES]
+                       withIntermediateDirectories:YES attributes:nil error:&error]) {
+                      Log([NSString stringWithFormat:@"Storage error %@: %@",name,error]); ok = NO;
+                  }
+              }
+              [@"Battlefront-iOS development build. No ISO is needed for this version.\n"
+                @"ISOs and other folders are reserved for future builds.\n"
+               writeToURL:[docs URLByAppendingPathComponent:@"README.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              Log(ok ? @"Storage initialized" : @"Storage partially initialized");
+              return ok;
+          }
+
+          @interface ProbeController : UIViewController <MTKViewDelegate>
+          @property(nonatomic,strong) MTKView *metalView;
+          @property(nonatomic,strong) id<MTLCommandQueue> queue;
+          @property(nonatomic,strong) UILabel *status;
+          @property(nonatomic,strong) UILabel *rustStatus;
+          @property(nonatomic,strong) UIButton *testButton;
+          @property(nonatomic) BOOL firstFrameSubmitted;
+          @property(nonatomic) BOOL alternate;
+          @end
+
+          @implementation ProbeController
+          - (BOOL)prefersStatusBarHidden { return YES; }
+          - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+          - (void)viewDidLoad {
+              [super viewDidLoad];
+              self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:1];
+              id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+              if (device) {
+                  self.queue = [device newCommandQueue];
+                  if (self.queue) {
+                      self.metalView = [[MTKView alloc] initWithFrame:self.view.bounds device:device];
+                      self.metalView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                      self.metalView.colorPixelFormat = MTLPixelFormatBGRA8Unorm;
+                      self.metalView.clearColor = MTLClearColorMake(0.025,0.12,0.15,1);
+                      self.metalView.preferredFramesPerSecond = 30;
+                      self.metalView.delegate = self;
+                      [self.view addSubview:self.metalView];
+                      Log([NSString stringWithFormat:@"Metal device: %@", device.name]);
+                  }
+              }
+              UILabel *title = [UILabel new];
+              title.text = @"BATTLEFRONT / iOS";
+              title.font = [UIFont monospacedSystemFontOfSize:26 weight:UIFontWeightBold];
+              title.textColor = UIColor.whiteColor;
+              title.textAlignment = NSTextAlignmentCenter;
+              UILabel *sub = [UILabel new];
+              sub.text = @"v0.2.0  •  NATIVE BOOT TEST";
+              sub.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightMedium];
+              sub.textColor = [UIColor colorWithRed:.55 green:.78 blue:.86 alpha:1];
+              sub.textAlignment = NSTextAlignmentCenter;
+              self.status = [UILabel new];
+              self.status.text = self.queue ? @"Metal: waiting for first frame" : @"Metal: initialization failed";
+              self.status.textColor = UIColor.whiteColor;
+              self.status.textAlignment = NSTextAlignmentCenter;
+              self.status.numberOfLines = 0;
+              self.rustStatus = [UILabel new];
+              self.rustStatus.text = @"OpenBF renderer: not tested";
+              self.rustStatus.textColor = UIColor.whiteColor;
+              self.rustStatus.textAlignment = NSTextAlignmentCenter;
+              self.rustStatus.numberOfLines = 0;
+              UILabel *storage = [UILabel new];
+              storage.text = PrepareStorage() ? @"Storage: ready · Files / On My iPhone / Battlefront-iOS" : @"Storage: check startup.log";
+              storage.font = [UIFont systemFontOfSize:13];
+              storage.textColor = UIColor.whiteColor;
+              storage.textAlignment = NSTextAlignmentCenter;
+              storage.numberOfLines = 0;
+              Log(@"UIKit scene started");
+              if (device) Log([NSString stringWithFormat:@"Metal device: %@",device.name]);
+              else Log(@"Metal device unavailable");
+              self.testButton = [UIButton buttonWithType:UIButtonTypeSystem];
+              [self.testButton setTitle:@"TEST OPENBF RENDERER" forState:UIControlStateNormal];
+              self.testButton.titleLabel.font = [UIFont monospacedSystemFontOfSize:15 weight:UIFontWeightBold];
+              [self.testButton setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+              self.testButton.backgroundColor = [UIColor colorWithRed:.10 green:.31 blue:.40 alpha:1];
+              self.testButton.layer.cornerRadius = 10;
+              [self.testButton.heightAnchor constraintEqualToConstant:44].active = YES;
+              [self.testButton addTarget:self action:@selector(runRust) forControlEvents:UIControlEventTouchUpInside];
+              UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[title,sub,self.status,self.rustStatus,storage,self.testButton]];
+              stack.axis = UILayoutConstraintAxisVertical; stack.spacing = 10;
+              stack.translatesAutoresizingMaskIntoConstraints = NO;
+              [self.view addSubview:stack];
+              UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
+              [NSLayoutConstraint activateConstraints:@[
+                  [stack.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+                  [stack.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+                  [stack.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:16],
+                  [stack.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-16],
+                  [stack.widthAnchor constraintLessThanOrEqualToConstant:570],
+              ]];
+          }
+          - (void)runRust {
+              if (!LogPath) { self.rustStatus.text = @"Storage unavailable; cannot run logged probe"; return; }
+              self.testButton.enabled = NO;
+              self.rustStatus.text = @"OpenBF renderer: initializing…";
+              self.alternate = YES;
+              Log(@"User requested OpenBF renderer initialization");
+              NSString *path = [LogPath copy];
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                  int result = openbf_renderer_probe(path.UTF8String);
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                      self.rustStatus.text = result == 0 ? @"OpenBF renderer: PASS" : [NSString stringWithFormat:@"OpenBF renderer: FAIL (%d) · check Logs", result];
+                      self.testButton.enabled = YES;
+                  });
+              });
+          }
+          - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size { }
+          - (void)drawInMTKView:(MTKView *)view {
+              view.clearColor = self.alternate ? MTLClearColorMake(.035,.17,.30,1) : MTLClearColorMake(.025,.12,.15,1);
+              MTLRenderPassDescriptor *pass = view.currentRenderPassDescriptor;
+              id<CAMetalDrawable> drawable = view.currentDrawable;
+              if (!pass || !drawable) return;
+              id<MTLCommandBuffer> command = [self.queue commandBuffer];
+              if (!command) return;
+              id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
+              if (!encoder) return;
+              [encoder endEncoding];
+              [command presentDrawable:drawable];
+              if (!self.firstFrameSubmitted) {
+                  self.firstFrameSubmitted = YES;
+                  [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                      BOOL ok = done.status == MTLCommandBufferStatusCompleted;
+                      dispatch_async(dispatch_get_main_queue(), ^{
+                          self.status.text = ok ? @"Metal: PASS · first GPU frame completed" : @"Metal: frame failed · check Logs";
+                          Log(ok ? @"Metal first frame completed" : [NSString stringWithFormat:@"Metal frame error: %@",done.error]);
+                      });
+                  }];
+              }
+              [command commit];
+          }
+          @end
+
+          @interface SceneDelegate : UIResponder <UIWindowSceneDelegate>
+          @property(nonatomic,strong) UIWindow *window;
+          @end
+          @implementation SceneDelegate
+          - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+              if (![scene isKindOfClass:UIWindowScene.class]) return;
+              self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+              self.window.rootViewController = [ProbeController new];
+              [self.window makeKeyAndVisible];
+          }
+          @end
+
+          @interface AppDelegate : UIResponder <UIApplicationDelegate>
+          @end
+          @implementation AppDelegate
+          - (UISceneConfiguration *)application:(UIApplication *)application configurationForConnectingSceneSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+              UISceneConfiguration *config = [[UISceneConfiguration alloc] initWithName:@"Default Configuration" sessionRole:session.role];
+              config.sceneClass = UIWindowScene.class;
+              config.delegateClass = SceneDelegate.class;
+              return config;
+          }
+          @end
+          int main(int argc, char **argv) {
+              @autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass(AppDelegate.class)); }
+          }
+          EOF
+
+      - name: Compile Rust static library and capture native linker flags
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only a local workspace member is new; use the existing dependency lock as the starting point.
+          cp engine/Cargo.lock output/Cargo.lock.before
+          cargo +stable rustc --manifest-path engine/Cargo.toml --offline --target aarch64-apple-ios --release -p ios_boot --lib -- --print native-static-libs 2>&1 | tee output/ios_boot_rust.log
+          cp engine/Cargo.lock output/Cargo.lock.after
+          test -s "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libios_boot.a"
+
+      - name: Link native scene shell and Rust library
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Payload/Battlefront-iOS.app
+          python3 - <<'PY'
+          import os, pathlib, re, shlex, subprocess
+          t = pathlib.Path('output/ios_boot_rust.log').read_text()
+          matches = re.findall(r'native-static-libs:\s*([^\n]+)', t)
+          if not matches: raise SystemExit('Rust did not report native static linker flags')
+          flags = shlex.split(matches[-1])
+          lib = pathlib.Path(os.environ['CARGO_TARGET_DIR']) / 'aarch64-apple-ios/release/libios_boot.a'
+          cmd = ['xcrun','--sdk','iphoneos','clang','-arch','arm64','-isysroot',os.environ['SDKROOT'],
+                 '-miphoneos-version-min=15.0','-fobjc-arc','-fblocks','-O2','ios-probe/main.m',str(lib),
+                 '-framework','UIKit','-framework','Foundation','-framework','Metal','-framework','MetalKit',
+                 '-framework','QuartzCore','-lc++',*flags,'-o','Payload/Battlefront-iOS.app/Battlefront-iOS']
+          print(shlex.join(cmd),flush=True)
+          subprocess.run(cmd,check=True)
+          PY
+          BIN=Payload/Battlefront-iOS.app/Battlefront-iOS
+          test -s "$BIN"
+          test "$(lipo -archs "$BIN")" = arm64
+          xcrun vtool -show-build "$BIN" | tee output/ipa-binary.txt
+          grep -Eiq 'platform[[:space:]]+IOS[[:space:]]*$' output/ipa-binary.txt
+          otool -L "$BIN" | tee -a output/ipa-binary.txt
+
+      - name: Package unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import plistlib
+          from pathlib import Path
+          info = dict(CFBundleExecutable='Battlefront-iOS', CFBundleIdentifier='com.openbf.battlefrontios',
+                      CFBundleName='Battlefront-iOS', CFBundleDisplayName='Battlefront-iOS',
+                      CFBundlePackageType='APPL', CFBundleInfoDictionaryVersion='6.0',
+                      CFBundleVersion='20', CFBundleShortVersionString='0.2.0', MinimumOSVersion='15.0',
+                      LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2], CFBundleSupportedPlatforms=['iPhoneOS'],
+                      UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
+                      UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
+                      **{'UISupportedInterfaceOrientations~ipad':['UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight']},
+                      UILaunchScreen={}, UIStatusBarHidden=True,
+                      UIApplicationSceneManifest={'UIApplicationSupportsMultipleScenes':False,
+                        'UISceneConfigurations':{'UIWindowSceneSessionRoleApplication':[{
+                          'UISceneConfigurationName':'Default Configuration','UISceneClassName':'UIWindowScene',
+                          'UISceneDelegateClassName':'SceneDelegate'}]}})
+          p = Path('Payload/Battlefront-iOS.app/Info.plist')
+          p.write_bytes(plistlib.dumps(info))
+          PY
+          plutil -lint Payload/Battlefront-iOS.app/Info.plist
+          if [[ -f LICENSE ]]; then cp LICENSE Payload/Battlefront-iOS.app/LICENSE-OpenBF.txt; fi
+          chmod +x Payload/Battlefront-iOS.app/Battlefront-iOS
+          zip -qry Battlefront-iOS-v0.2.0.ipa Payload
+          unzip -t Battlefront-iOS-v0.2.0.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Battlefront-iOS-IPA-v0.2.0
+          path: Battlefront-iOS-v0.2.0.ipa
+          if-no-files-found: error
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Battlefront-iOS-v0.2.0-Diagnostics
+          path: output/
+          if-no-files-found: warn
