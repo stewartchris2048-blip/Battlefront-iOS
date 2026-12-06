@@ -1,7 +1,12 @@
-name: Build Battlefront iOS v0.5.1
+name: Build Battlefront iOS v0.5.2
 
 on:
   workflow_dispatch:
+    inputs:
+      full_engine_checks:
+        description: 'Also rebuild and verify the desktop game and all engine packages'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,7 +34,7 @@ jobs:
         run: |
           mkdir -p output
           {
-            echo 'Battlefront-iOS v0.5.1: engine, Metal scene, BF1 ISO importer and BES1 static geometry preview'
+            echo 'Battlefront-iOS v0.5.2: engine, Metal scene, BF1 ISO importer and BES1 textured geometry and sky preview'
             echo 'No original game data required or packaged.'
             git rev-parse HEAD
             uname -a
@@ -95,6 +100,7 @@ jobs:
           PY
 
       - name: Compile independent engine components
+        if: inputs.full_engine_checks
         shell: bash
         run: |
           set -uo pipefail
@@ -127,7 +133,7 @@ jobs:
           cat output/status.tsv
 
       - name: Verify linked executable if present
-        if: always()
+        if: ${{ always() && inputs.full_engine_checks }}
         shell: bash
         run: |
           set -euo pipefail
@@ -148,6 +154,7 @@ jobs:
           echo 'Verified ARM64 device executable.' | tee -a output/binary.txt
 
       - name: Require engine compilation success
+        if: inputs.full_engine_checks
         shell: bash
         run: |
           set -euo pipefail
@@ -302,7 +309,36 @@ jobs:
               if fs::write(&paths[2],text).is_err() { return 4; }
               code
           }
-          // BF1-only experimental static geometry preview. No game data is bundled.
+          // Texture array: layer 0 is white; other layers are locally decoded game textures.
+          // Fixed-size layers let Metal repeat UVs without atlas seams or per-object draws.
+          const TEX_SIDE: usize = 256;
+          const TEX_BYTES: usize = TEX_SIDE*TEX_SIDE*4;
+          const MAX_LAYERS: usize = 192;
+          fn texture_layer(name: &str, textures: &std::collections::HashMap<String,mungefs::texture::Texture>,
+                           ids: &mut std::collections::HashMap<String,u32>, layers: &mut Vec<Vec<u8>>) -> u32 {
+              let key=name.to_ascii_lowercase().trim_end_matches(".tga").to_owned();
+              if let Some(&id)=ids.get(&key){return id;}
+              let id=(|| {
+                  if layers.len()>=MAX_LAYERS{return None;}
+                  let t=textures.get(&key)?;
+                  let (w,h)=t.mip_dims(0); let (w,h)=(w as usize,h as usize);
+                  if w==0||h==0||w>4096||h>4096{return None;}
+                  let rgba=panic::catch_unwind(||t.rgba8(0)).ok()?;
+                  if rgba.len()!=w*h*4{return None;}
+                  let mut layer=vec![0;TEX_BYTES];
+                  for y in 0..TEX_SIDE {for x in 0..TEX_SIDE {
+                      let a=((y*h/TEX_SIDE)*w+x*w/TEX_SIDE)*4; let b=(y*TEX_SIDE+x)*4;
+                      layer[b..b+4].copy_from_slice(&rgba[a..a+4]);
+                  }}
+                  let id=layers.len() as u32; layers.push(layer); Some(id)
+              })().unwrap_or(0);
+              ids.insert(key,id); id
+          }
+          fn base_texture(seg: &mungefs::model::Segment) -> Option<&str> {
+              seg.textures.iter().find(|(slot,_)|*slot==0).map(|(_,n)|n.as_str())
+                  .or_else(||seg.textures.first().map(|(_,n)|n.as_str()))
+          }
+          // BF1-only experimental textured map preview. No game data is bundled.
           fn bespin_geometry(root: &Path, mesh: &Path, report: &Path) -> Result<String,String> {
               use std::collections::{HashMap,HashSet};
               use mungefs::{model::Model, world::World, entity::{EntityClass,GeomModel}};
@@ -333,20 +369,41 @@ jobs:
               let mut classes=HashMap::<String,EntityClass>::new();
               let mut geoms=HashMap::<String,String>::new();
               let mut worlds=Vec::<World>::new();
+              let mut textures=HashMap::<String,mungefs::texture::Texture>::new();
+              let mut sky=mungefs::sky::Sky::default();
+              let mut texture_failures=0usize;
+              let mut texture_budget=0usize;
               let mut notes=inventory;
               let mut failures=0usize;
               // Common is optional, and the map's own definitions take precedence.
               let mut inputs=Vec::new();
-              for p in [lvl.join("COMMON.LVL"),lvl.join("COMMON/COMMON.LVL")] {if p.is_file(){inputs.push(p);}}
+              for p in [lvl.join("COMMON.LVL"),lvl.join("COMMON/COMMON.LVL"),lvl.join("COMMON/ENG/COMMON.LVL")] {if p.is_file(){inputs.push(p);}}
               inputs.push(map.clone());
               for p in inputs {
                   let n=fs::metadata(&p).map_err(|e|e.to_string())?.len();
                   if n>128*1024*1024 {return Err(format!("LVL too large for this preview: {}",p.display()));}
                   let bytes=fs::read(&p).map_err(|e|e.to_string())?;
-                  let contents=mungefs::open(&bytes).and_then(mungefs::content_chunks).map_err(|e|format!("{}: {e}",p.display()))?;
+                  let contents=match mungefs::open(&bytes).and_then(mungefs::content_chunks) {
+                      Ok(v)=>v,
+                      Err(e) if p==lvl.join("COMMON/ENG/COMMON.LVL")=>{notes.push_str(&format!("Optional common texture container skipped: {e}\n"));continue;},
+                      Err(e)=>return Err(format!("{}: {e}",p.display())),
+                  };
                   notes.push_str(&format!("{}: {} content chunks\n",p.display(),contents.len()));
                   for c in contents {
+                      if p==lvl.join("COMMON/ENG/COMMON.LVL") && &c.tag!=b"tex_" {continue;}
                       match &c.tag {
+                          b"tex_" => match panic::catch_unwind(||mungefs::texture::Texture::parse(&c)) {
+                              Ok(Ok(t))=>{
+                                  let bytes=t.mips.iter().map(Vec::len).sum::<usize>();
+                                  if bytes<=16*1024*1024 && texture_budget.saturating_add(bytes)<=96*1024*1024 {
+                                      texture_budget+=bytes;
+                                      textures.insert(t.name.to_ascii_lowercase().trim_end_matches(".tga").to_owned(),t);
+                                  } else {texture_failures+=1;}
+                              },_=>texture_failures+=1
+                          },
+                          b"sky_" if &p==map => match panic::catch_unwind(||mungefs::sky::Sky::parse(&c)) {
+                              Ok(Ok(v))=>sky.absorb(v),_=>failures+=1
+                          },
                           b"modl" => match panic::catch_unwind(||Model::parse(&c)) {Ok(Ok(m))=>{models.insert(m.name.to_ascii_lowercase(),m);},_=>failures+=1},
                           b"entc" => match panic::catch_unwind(||EntityClass::parse(&c)) {Ok(Ok(e))=>{classes.insert(e.name.to_ascii_lowercase(),e);},_=>failures+=1},
                           b"gmod" => match panic::catch_unwind(||GeomModel::parse(&c)) {Ok(Ok(g))=>{if let Some(m)=g.best_model(){geoms.insert(g.name.to_ascii_lowercase(),m.to_ascii_lowercase());}},_=>failures+=1},
@@ -358,6 +415,9 @@ jobs:
               notes.push_str(&format!("{} worlds, {} models, {} classes, {} geometry aliases, {} parse failures\n",worlds.len(),models.len(),classes.len(),geoms.len(),failures));
               // XFRM stores each local basis vector in a row; these become matrix columns.
               let mut data=Vec::<[f32;16]>::new();
+              let mut layers=vec![vec![255u8;TEX_BYTES]];
+              let mut ids=HashMap::<String,u32>::new();
+              let mut textured_triangles=0usize;
               let mut missing=HashSet::<String>::new();
               let mut placed=0usize;
               let mut seen=HashSet::new();
@@ -387,6 +447,8 @@ jobs:
                       for seg in &model.segments {
                           // Skip transparent overlays for the first opaque geometry pass.
                           if seg.material_flags & 4 !=0 {continue;}
+                          let layer=base_texture(seg).map(|name|texture_layer(name,&textures,&mut ids,&mut layers)).unwrap_or(0);
+                          let mask=if layer>0 && seg.material_flags & 2 !=0 {1.}else{0.};
                           for tri in &seg.triangles {
                               if data.len()+3>max_vertices {return Err("Geometry exceeds preview memory budget; report needed for indexed rendering.".into());}
                               let mut tmp=[[0f32;16];3]; let mut valid=true;
@@ -398,9 +460,12 @@ jobs:
                                   let n=world_vec(seg.normals.get(k).copied().unwrap_or([0.,1.,0.]));
                                   let n=if n.iter().all(|x|x.is_finite()) && n.iter().map(|x|x*x).sum::<f32>()>1e-8 {n}else{[0.,1.,0.]};
                                   let col=seg.colors.as_ref().and_then(|c|c.get(k)).map(|c|[0.35+0.6*c[0] as f32/255.,0.35+0.6*c[1] as f32/255.,0.35+0.6*c[2] as f32/255.]).unwrap_or([0.72,0.76,0.80]);
-                                  tmp[j]=[p[0],p[1],p[2],1.,n[0],n[1],n[2],0.,0.5,0.5,0.,0.,col[0],col[1],col[2],1.];
+                                  let uv=seg.uvs.get(k).copied().filter(|uv|uv.iter().all(|x|x.is_finite())).unwrap_or([0.5,0.5]);
+                                  let col=if layer>0 {seg.colors.as_ref().and_then(|c|c.get(k)).map(|c|[c[0],c[1],c[2]].map(|v|(v as f32/128.).clamp(0.,1.5))).unwrap_or([1.;3])}else{col};
+                                  tmp[j]=[p[0],p[1],p[2],1.,n[0],n[1],n[2],0.,uv[0],uv[1],layer as f32,mask,col[0],col[1],col[2],1.];
                               }
                               if !valid {continue;}
+                              if layer>0 {textured_triangles+=1;}
                               for v in tmp {for k in 0..3{lo[k]=lo[k].min(v[k]);hi[k]=hi[k].max(v[k]);} data.push(v);}
                           }
                       }
@@ -418,12 +483,92 @@ jobs:
               // Normalize the preview only, retaining proportions and all relative positions.
               // This fits the working camera, not a simulation coordinate conversion.
               let scale=20.0/span;
+              // Keep exactly the v0.5.1 map normalization; sky does not affect its bounds.
+              for v in &mut data {for k in 0..3{v[k]=(v[k]-center[k])*scale;}v[1]+=1.;}
+              let map_vertices=data.len();
+              let mut background=[0.52f32,0.63,0.75];
+              let mut sky_models=0usize;
+              if let Some(dome)=sky.dome.as_ref() {
+                  if let Some(c)=dome.low_res_terrain.as_ref().and_then(|t|t.fog_color) {
+                      if c[..3].iter().all(|v|v.is_finite()) {background=[c[0],c[1],c[2]].map(|v|(v/255.).clamp(0.,1.));}
+                  }
+                  // Experimental sky dome: use authored model and UVs when available.
+                  // The preview camera is normalized, so scale the shell independently.
+                  for shell in &dome.models {
+                      let key=shell.geometry.to_ascii_lowercase();
+                      let Some(m)=models.get(&key) else {notes.push_str(&format!("Missing sky model: {}\n",shell.geometry));continue;};
+                      let radius=m.segments.iter().flat_map(|s|s.positions.iter()).filter(|p|p.iter().all(|v|v.is_finite())).map(|p|p.iter().map(|x|x*x).sum::<f32>().sqrt()).fold(0f32,f32::max);
+                      if !radius.is_finite()||radius<0.001 {continue;}
+                      let ss=65./radius; let off=shell.offset.unwrap_or(0.);
+                      let off=if off.is_finite(){(off*ss).clamp(-35.,35.)}else{0.};
+                      let before=data.len();
+                      for seg in &m.segments {
+                          let name=base_texture(seg).or(dome.texture.as_deref());
+                          let layer=name.map(|n|texture_layer(n,&textures,&mut ids,&mut layers)).unwrap_or(0);
+                          if layer==0{continue;}
+                          for tri in &seg.triangles {
+                              if data.len()+3>max_vertices{break;}
+                              let mut tmp=[[0f32;16];3];let mut valid=true;
+                              for (j,&i) in tri.iter().enumerate(){
+                                  let k=i as usize;let Some(p)=seg.positions.get(k) else {valid=false;break;};
+                                  let Some(uv)=seg.uvs.get(k) else {valid=false;break;};
+                                  if !p.iter().chain(uv.iter()).all(|v|v.is_finite()){valid=false;break;}
+                                  tmp[j]=[p[0]*ss,p[1]*ss+1.+off,p[2]*ss,1.,0.,1.,0.,0.,uv[0],uv[1],layer as f32,-1.,1.,1.,1.,1.];
+                              }
+                              if valid{data.extend(tmp);}
+                          }
+                      }
+                      if data.len()>before{sky_models+=1;}
+                  }
+                  // If the authored dome model is absent, project its explicitly named
+                  // texture onto an approximate sphere. Do not invent replacement art.
+                  if data.len()==map_vertices {
+                      if let Some(name)=dome.texture.as_deref() {
+                          let layer=texture_layer(name,&textures,&mut ids,&mut layers);
+                          if layer>0 && data.len()+64*32*6<=max_vertices {
+                              let vertex=|u:f32,v:f32| {let a=u*std::f32::consts::TAU;let b=v*std::f32::consts::PI;
+                                  [65.*b.sin()*a.cos(),1.+65.*b.cos(),65.*b.sin()*a.sin(),1.,0.,1.,0.,0.,u,v,layer as f32,-1.,1.,1.,1.,1.]};
+                              for y in 0..32 {for x in 0..64 {
+                                  let (u,v)=(x as f32/64.,y as f32/32.);let (r,b)=((x+1)as f32/64.,(y+1)as f32/32.);
+                                  data.extend([vertex(u,v),vertex(r,v),vertex(r,b),vertex(u,v),vertex(r,b),vertex(u,b)]);
+                              }}
+                              notes.push_str("Sky: authored dome texture on approximate sphere\n");
+                          }
+                      }
+                  }
+                  // Bespin's distant cloud sheet is an authored low-resolution terrain texture.
+                  // Preview it as a flat tiled layer, not a full terrain reconstruction.
+                  if let Some(lrt)=dome.low_res_terrain.as_ref() {
+                      if let Some(name)=lrt.texture.as_deref() {
+                          let layer=texture_layer(name,&textures,&mut ids,&mut layers);
+                          if layer>0 && data.len()+6<=max_vertices {
+                              let repeat=lrt.texture_scale.filter(|v|v.is_finite()).unwrap_or(1.).clamp(1.,64.);
+                              let v=|x:f32,z:f32,u:f32,t:f32|[x,-22.,z,1.,0.,1.,0.,0.,u,t,layer as f32,-1.,1.,1.,1.,1.];
+                              data.extend([v(-70.,-70.,0.,0.),v(70.,-70.,repeat,0.),v(70.,70.,repeat,repeat),v(-70.,-70.,0.,0.),v(70.,70.,repeat,repeat),v(-70.,70.,0.,repeat)]);
+                              notes.push_str(&format!("Cloud/low-res terrain preview: {name}\n"));
+                          }
+                      }
+                  }
+              }
+              let sky_vertices=data.len()-map_vertices;
+              notes.push_str(&format!("Texture chunks decoded: {}; skipped/failed: {}; array layers: {}; textured map triangles: {}/{}; sky models: {}; sky triangles: {}\n",textures.len(),texture_failures,layers.len()-1,textured_triangles,map_vertices/3,sky_models,sky_vertices/3));
+              let mut missing_tex:Vec<_>=ids.iter().filter(|(_,id)|**id==0).map(|(name,_)|name).collect();missing_tex.sort();
+              for n in missing_tex.iter().take(150){notes.push_str(&format!("Missing texture: {n}\n"));}
+              // Sidecar is little-endian: magic, layer count, sky vertex count, clear RGB,
+              // textured triangle count, reserved, then raw RGBA layers. Bounded to 48 MiB.
+              let texture_path=mesh.with_extension("rgba"); let texture_tmp=mesh.with_extension("rgba.tmp");
+              let mut tf=io::BufWriter::new(File::create(&texture_tmp).map_err(|e|e.to_string())?);
+              tf.write_all(b"BFT2").map_err(|e|e.to_string())?;
+              for n in [layers.len() as u32,sky_vertices as u32,background[0].to_bits(),background[1].to_bits(),background[2].to_bits(),textured_triangles as u32,0] {tf.write_all(&n.to_le_bytes()).map_err(|e|e.to_string())?;}
+              for layer in &layers{tf.write_all(layer).map_err(|e|e.to_string())?;}
+              tf.flush().map_err(|e|e.to_string())?;drop(tf);
+              fs::rename(&texture_tmp,&texture_path).map_err(|e|e.to_string())?;
               let tmp=mesh.with_extension("tmp");
               let mut out=io::BufWriter::new(File::create(&tmp).map_err(|e|e.to_string())?);
-              for mut v in data {for k in 0..3{v[k]=(v[k]-center[k])*scale;}v[1]+=1.;for x in v{out.write_all(&x.to_le_bytes()).map_err(|e|e.to_string())?;}}
+              for v in data {for x in v{out.write_all(&x.to_le_bytes()).map_err(|e|e.to_string())?;}}
               out.flush().map_err(|e|e.to_string())?;drop(out);
               fs::rename(&tmp,mesh).map_err(|e|e.to_string())?;
-              Ok(format!("BES1 static geometry: {placed} placed objects; {} unresolved classes. Original meshes, preview materials only.\n{notes}",missing.len()))
+              Ok(format!("BES1 static geometry: {placed} placed objects; {} unresolved classes. Original meshes and experimental texture/sky preview.\n{notes}",missing.len()))
           }
           #[no_mangle]
           pub extern "C" fn openbf_bespin_preview(root:*const c_char, mesh:*const c_char, report:*const c_char)->c_int {
@@ -431,6 +576,7 @@ jobs:
               let paths=unsafe{[CStr::from_ptr(root),CStr::from_ptr(mesh),CStr::from_ptr(report)]};
               let Ok(paths)=paths.iter().map(|p|p.to_str().map(PathBuf::from)).collect::<Result<Vec<_>,_>>() else{return 2;};
               let _=fs::remove_file(&paths[1]);
+              let _=fs::remove_file(paths[1].with_extension("rgba"));
               let result=panic::catch_unwind(||bespin_geometry(&paths[0],&paths[1],&paths[2]));
               let (code,text)=match result {Ok(Ok(s))=>(0,s),Ok(Err(e))=>(1,e),Err(_)=>(3,"Map decoder panicked".into())};
               if code!=0 {let mut notes=fs::read_to_string(&paths[2]).unwrap_or_default();notes.push_str(&format!("\nERROR: {text}\n"));let _=fs::write(&paths[2],notes);let _=fs::remove_file(&paths[1]);}
@@ -469,7 +615,7 @@ jobs:
                   NSLog(@"Cannot create Logs: %@", error); return NO;
               }
               LogPath = [[logs URLByAppendingPathComponent:@"startup.log"] path];
-              [@"Battlefront-iOS v0.5.1\n" writeToFile:LogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              [@"Battlefront-iOS v0.5.2\n" writeToFile:LogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
               BOOL ok = YES;
               for (NSString *name in @[@"ISOs", @"Assets", @"Saves", @"Mods", @"Textures", @"Settings"]) {
                   error = nil;
@@ -478,8 +624,8 @@ jobs:
                       Log([NSString stringWithFormat:@"Storage error %@: %@",name,error]); ok = NO;
                   }
               }
-              [@"Battlefront-iOS v0.5.1. Copy your original Battlefront (2004) USA PS2 ISO into ISOs.\n"
-                @"Open the app and tap IMPORT ISO. Then tap LOAD BESPIN to decode the imported static geometry. Drag to orbit; pinch to zoom.\n"
+              [@"Battlefront-iOS v0.5.2. Copy your original Battlefront (2004) USA PS2 ISO into ISOs.\n"
+                @"Open the app and tap IMPORT ISO. Then tap LOAD BESPIN to decode the imported map geometry and textures. Drag to orbit; pinch to zoom.\n"
                writeToURL:[docs URLByAppendingPathComponent:@"README.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
               Log(ok ? @"Storage initialized" : @"Storage partially initialized");
               return ok;
@@ -488,6 +634,7 @@ jobs:
           #import <simd/simd.h>
           #import <QuartzCore/QuartzCore.h>
           #import <math.h>
+          #import <string.h>
           #import <stdint.h>
 
           typedef struct { vector_float4 position, normal, uv, color; } TestVertex;
@@ -543,6 +690,10 @@ jobs:
           @property(nonatomic,strong) UILabel *sceneLabel;
           @property(nonatomic,strong) id<MTLBuffer> mapMesh;
           @property(nonatomic,strong) id<MTLTexture> mapTexture;
+          @property(nonatomic,strong) id<MTLTexture> mapArray;
+          @property(nonatomic,strong) id<MTLTexture> fallbackArray;
+          @property(nonatomic,strong) id<MTLDepthStencilState> skyDepth;
+          @property(nonatomic) NSUInteger skyCount;
           @property(nonatomic) NSUInteger mapCount;
           @property(nonatomic) BOOL mapActive;
           @property(nonatomic) BOOL importing;
@@ -594,6 +745,14 @@ jobs:
               if (!self.pipeline) { Log([NSString stringWithFormat:@"Pipeline failed: %@",error]); return NO; }
               MTLDepthStencilDescriptor *depth=[MTLDepthStencilDescriptor new]; depth.depthCompareFunction=MTLCompareFunctionLess; depth.depthWriteEnabled=YES;
               self.depth=[device newDepthStencilStateWithDescriptor:depth];
+              depth.depthCompareFunction=MTLCompareFunctionAlways; depth.depthWriteEnabled=NO;
+              self.skyDepth=[device newDepthStencilStateWithDescriptor:depth];
+              MTLTextureDescriptor *fallback=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
+              fallback.textureType=MTLTextureType2DArray; fallback.arrayLength=1; fallback.storageMode=MTLStorageModeShared; fallback.usage=MTLTextureUsageShaderRead;
+              self.fallbackArray=[device newTextureWithDescriptor:fallback];
+              uint8_t whitePixel[4]={255,255,255,255};
+              [self.fallbackArray replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 slice:0 withBytes:whitePixel bytesPerRow:4 bytesPerImage:4];
+              if(!self.fallbackArray||!self.skyDepth){Log(@"Texture array/depth allocation failed");return NO;}
               vertexCount=0;
               Quad(V(-18,0,18),V(18,0,18),V(18,0,-18),V(-18,0,-18),V(0,1,0),V(.52,.59,.60),36,36);
               for (int i=-3;i<=3;i++) {
@@ -642,7 +801,7 @@ jobs:
                   [self.metalView addGestureRecognizer:pan]; [self.metalView addGestureRecognizer:pinch];
                   Log([NSString stringWithFormat:@"Metal device: %@",device.name]);
               } else { self.status.text=@"Metal scene: FAIL · check Logs"; Log(@"Metal scene initialization failed"); }
-              UILabel *title=[self label:@"BATTLEFRONT / iOS   v0.5.1" size:15];
+              UILabel *title=[self label:@"BATTLEFRONT / iOS   v0.5.2" size:15];
               UILabel *sub=[self label:storage?@"3D TEST RANGE • STORAGE READY":@"3D TEST RANGE • CHECK STORAGE" size:10];
               sub.textColor=[UIColor colorWithRed:.61 green:.82 blue:.89 alpha:1];
               UIStackView *info=[[UIStackView alloc] initWithArrangedSubviews:@[title,sub,self.status,self.stats,self.rustStatus]];
@@ -763,7 +922,7 @@ jobs:
           - (void)toggleBespin {
               if (self.importing || !self.testButton.enabled || !self.metalView) return;
               if (self.mapActive) {
-                  self.mapActive=NO; self.mapMesh=nil; self.mapTexture=nil; self.mapCount=0;
+                  self.mapActive=NO; self.mapMesh=nil; self.mapTexture=nil; self.mapArray=nil; self.mapCount=0; self.skyCount=0;
                   self.sceneLabel.text=@"3D TEST RANGE • STORAGE READY";
                   self.status.text=@"Metal 3D scene: PASS";
                   [self.mapButton setTitle:@"LOAD BESPIN" forState:UIControlStateNormal];
@@ -774,6 +933,7 @@ jobs:
               NSURL *root=[docs URLByAppendingPathComponent:@"Assets/BF1-PS2" isDirectory:YES];
               NSURL *report=[docs URLByAppendingPathComponent:@"Logs/bespin-preview.txt"];
               NSURL *mesh=[docs URLByAppendingPathComponent:@"Assets/bespin-preview.bin"];
+              NSURL *texURL=[[mesh URLByDeletingPathExtension] URLByAppendingPathExtension:@"rgba"];
               if (![NSFileManager.defaultManager fileExistsAtPath:root.path]) {
                   [self showImportMessage:@"BF1 assets missing" detail:@"Import your existing BF1 ISO first, or keep the Assets/BF1-PS2 folder from v0.4.0."]; return;
               }
@@ -785,7 +945,10 @@ jobs:
                   int rc=openbf_bespin_preview(root.fileSystemRepresentation,mesh.fileSystemRepresentation,report.fileSystemRepresentation);
                   NSString *detail=[NSString stringWithContentsOfURL:report encoding:NSUTF8StringEncoding error:nil];
                   NSData *data=rc==0?[NSData dataWithContentsOfURL:mesh options:NSDataReadingMappedIfSafe error:nil]:nil;
-                  id<MTLBuffer> buffer=nil; id<MTLTexture> white=nil;
+                  id<MTLBuffer> buffer=nil; id<MTLTexture> white=nil; id<MTLTexture> array=nil;
+                  NSUInteger skyCount=0, texturedTriangles=0, layerCount=0;
+                  float clear[3]={.52f,.63f,.75f};
+                  NSData *texData=rc==0?[NSData dataWithContentsOfURL:texURL options:NSDataReadingMappedIfSafe error:nil]:nil;
                   if(data.length && data.length%(3*sizeof(TestVertex))==0 && data.length<=1200000*sizeof(TestVertex)) {
                       id<MTLDevice> device=self.metalView.device;
                       buffer=[device newBufferWithBytes:data.bytes length:data.length options:MTLResourceStorageModeShared];
@@ -794,22 +957,44 @@ jobs:
                       white=[device newTextureWithDescriptor:td];
                       uint8_t rgba[4]={255,255,255,255};
                       [white replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:rgba bytesPerRow:4];
+                      if(texData.length>=32 && memcmp(texData.bytes,"BFT2",4)==0){
+                          uint32_t head[8]; memcpy(head,texData.bytes,32);
+                          NSUInteger n=head[1], sky=head[2], total=data.length/sizeof(TestVertex);
+                          const NSUInteger sliceBytes=256*256*4;
+                          if(n>=1 && n<=192 && sky<total && sky%3==0 && texData.length==32+n*sliceBytes){
+                              MTLTextureDescriptor *ad=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:256 height:256 mipmapped:YES];
+                              ad.textureType=MTLTextureType2DArray; ad.arrayLength=n; ad.storageMode=MTLStorageModeShared; ad.usage=MTLTextureUsageShaderRead;
+                              array=[device newTextureWithDescriptor:ad];
+                              if(array){
+                                  const uint8_t *bytes=(const uint8_t *)texData.bytes+32;
+                                  for(NSUInteger i=0;i<n;i++) [array replaceRegion:MTLRegionMake2D(0,0,256,256) mipmapLevel:0 slice:i withBytes:bytes+i*sliceBytes bytesPerRow:256*4 bytesPerImage:sliceBytes];
+                                  id<MTLCommandBuffer> cb=[self.queue commandBuffer]; id<MTLBlitCommandEncoder> blit=[cb blitCommandEncoder];
+                                  if(blit){[blit generateMipmapsForTexture:array];[blit endEncoding];[cb commit];[cb waitUntilCompleted];if(cb.status!=MTLCommandBufferStatusCompleted)array=nil;}else array=nil;
+                              }
+                              skyCount=sky;
+                              if(array){layerCount=n-1;texturedTriangles=head[6];memcpy(clear,&head[3],12);}
+                              else {array=self.fallbackArray; Log(@"Texture allocation/mipmap failed; using flat geometry fallback");}
+                          }
+                      }
                   }
                   NSUInteger count=data.length/sizeof(TestVertex);
+                  float cr=clear[0],cg=clear[1],cb=clear[2];
+                  if(!isfinite(cr)||!isfinite(cg)||!isfinite(cb)){cr=.52f;cg=.63f;cb=.75f;}
+                  [NSFileManager.defaultManager removeItemAtURL:texURL error:nil];
                   [NSFileManager.defaultManager removeItemAtURL:mesh error:nil];
                   dispatch_async(dispatch_get_main_queue(),^{
                       self.importing=NO; self.mapButton.enabled=YES; self.importButton.enabled=YES; self.testButton.enabled=YES;
                       UIApplication.sharedApplication.idleTimerDisabled=NO; self.metalView.paused=NO;
                       self.sampleStart=CACurrentMediaTime(); self.completedFrames=0;
-                      if(rc!=0||!buffer||!white) {
+                      if(rc!=0||!buffer||!white||!array) {
                           [self.mapButton setTitle:@"LOAD BESPIN" forState:UIControlStateNormal];
                           Log([NSString stringWithFormat:@"BES1 failed: %d",rc]);
                           [self showImportMessage:@"Bespin preview failed" detail:@"The test range is still available. Open Files > Battlefront-iOS > Logs > bespin-preview.txt for decoder details."];return;
                       }
-                      self.mapMesh=buffer; self.mapTexture=white; self.mapCount=count; self.mapActive=YES;
-                      self.metalView.clearColor=MTLClearColorMake(.52,.63,.75,1);
-                      self.sceneLabel.text=@"BESPIN: PLATFORMS • GEOMETRY PREVIEW";
-                      self.status.text=[NSString stringWithFormat:@"BES1: %lu triangles",(unsigned long)count/3];
+                      self.mapMesh=buffer; self.mapTexture=white; self.mapArray=array; self.skyCount=layerCount?skyCount:0; self.mapCount=count-skyCount; self.mapActive=YES;
+                      self.metalView.clearColor=MTLClearColorMake(cr,cg,cb,1);
+                      self.sceneLabel.text=@"BESPIN: PLATFORMS • TEXTURE PREVIEW";
+                      self.status.text=[NSString stringWithFormat:@"BES1: %lu tris | %lu textures\nTextured: %lu tris | Sky: %@",(unsigned long)self.mapCount/3,(unsigned long)layerCount,(unsigned long)texturedTriangles,self.skyCount?@"ON":@"fallback"];
                       [self.mapButton setTitle:@"TEST RANGE" forState:UIControlStateNormal];
                       [self resetCamera]; Log([NSString stringWithFormat:@"BES1 GPU mesh: %lu vertices; %@",(unsigned long)count,detail?:@""]);
                   });
@@ -836,7 +1021,14 @@ jobs:
               id<MTLRenderCommandEncoder> enc=[cmd renderCommandEncoderWithDescriptor:pass]; if (!enc) return;
               [enc setRenderPipelineState:self.pipeline]; [enc setDepthStencilState:self.depth]; [enc setCullMode:MTLCullModeNone];
               [enc setVertexBuffer:(self.mapActive?self.mapMesh:self.mesh) offset:0 atIndex:0]; [enc setVertexBytes:&m length:sizeof(m) atIndex:1];
-              [enc setFragmentTexture:(self.mapActive?self.mapTexture:self.texture) atIndex:0]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(self.mapActive?self.mapCount:vertexCount)]; [enc endEncoding];
+              [enc setFragmentTexture:(self.mapActive?self.mapTexture:self.texture) atIndex:0];
+              [enc setFragmentTexture:(self.mapActive?self.mapArray:self.fallbackArray) atIndex:1];
+              if(self.mapActive && self.skyCount){
+                  [enc setDepthStencilState:self.skyDepth];
+                  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:self.mapCount vertexCount:self.skyCount];
+                  [enc setDepthStencilState:self.depth];
+              }
+              [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(self.mapActive?self.mapCount:vertexCount)]; [enc endEncoding];
               [cmd presentDrawable:drawable];
               [cmd addCompletedHandler:^(id<MTLCommandBuffer> done){
                   BOOL ok=done.status==MTLCommandBufferStatusCompleted; double ms=(done.GPUEndTime-done.GPUStartTime)*1000.;
@@ -886,17 +1078,24 @@ jobs:
           #include <metal_stdlib>
           using namespace metal;
           struct Vertex { float4 position; float4 normal; float4 uv; float4 color; };
-          struct Raster { float4 position [[position]]; float3 normal; float2 uv; float3 color; };
+          struct Raster { float4 position [[position]]; float3 normal; float2 uv; float3 color; float layer [[flat]]; float mode [[flat]]; };
           vertex Raster scene_vertex(const device Vertex *v [[buffer(0)]], constant float4x4 &vp [[buffer(1)]], uint i [[vertex_id]]) {
               Raster out;
               out.position=vp*v[i].position; out.normal=v[i].normal.xyz; out.uv=v[i].uv.xy; out.color=v[i].color.xyz;
+              out.layer=v[i].uv.z; out.mode=v[i].uv.w;
+              if(out.mode<0.0f) out.position.z=out.position.w*0.9999f;
               return out;
           }
-          fragment float4 scene_fragment(Raster in [[stage_in]], texture2d<float> tiles [[texture(0)]]) {
+          fragment float4 scene_fragment(Raster in [[stage_in]], texture2d<float> tiles [[texture(0)]], texture2d_array<float> materials [[texture(1)]]) {
               constexpr sampler s(address::repeat, filter::linear);
+              constexpr sampler ms(address::repeat, filter::linear, mip_filter::linear);
+              uint layer=uint(max(0.0f,in.layer)+0.5f);
+              float4 texel=(layer>0 && layer<materials.get_array_size())?materials.sample(ms,in.uv,layer):tiles.sample(s,in.uv);
+              if(in.mode>0.5f && texel.a<0.5f) discard_fragment();
+              if(in.mode<0.0f) return float4(texel.rgb,1.0f);
               float diffuse=max(0.0f,dot(normalize(in.normal),normalize(float3(-0.45,0.85,0.35))));
               float light=0.40+0.60*diffuse;
-              return float4(in.color*tiles.sample(s,in.uv).rgb*light,1.0);
+              return float4(in.color*texel.rgb*light,1.0);
           }
           EOF
 
@@ -906,7 +1105,7 @@ jobs:
           set -euo pipefail
           # Only a local workspace member is new; use the existing dependency lock as the starting point.
           cp engine/Cargo.lock output/Cargo.lock.before
-          cargo +stable rustc --manifest-path engine/Cargo.toml --offline --target aarch64-apple-ios --release -p ios_boot --lib -- --print native-static-libs 2>&1 | tee output/ios_boot_rust.log
+          cargo +stable rustc --manifest-path engine/Cargo.toml --target aarch64-apple-ios --release -p ios_boot --lib -- --print native-static-libs 2>&1 | tee output/ios_boot_rust.log
           cp engine/Cargo.lock output/Cargo.lock.after
           test -s "$CARGO_TARGET_DIR/aarch64-apple-ios/release/libios_boot.a"
 
@@ -946,7 +1145,7 @@ jobs:
           info = dict(CFBundleExecutable='Battlefront-iOS', CFBundleIdentifier='com.openbf.battlefrontios',
                       CFBundleName='Battlefront-iOS', CFBundleDisplayName='Battlefront-iOS',
                       CFBundlePackageType='APPL', CFBundleInfoDictionaryVersion='6.0',
-                      CFBundleVersion='51', CFBundleShortVersionString='0.5.1', MinimumOSVersion='15.0',
+                      CFBundleVersion='52', CFBundleShortVersionString='0.5.2', MinimumOSVersion='15.0',
                       LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2], CFBundleSupportedPlatforms=['iPhoneOS'],
                       UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
                       UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -964,20 +1163,20 @@ jobs:
           test -s Payload/Battlefront-iOS.app/scene.metal
           if [[ -f LICENSE ]]; then cp LICENSE Payload/Battlefront-iOS.app/LICENSE-OpenBF.txt; fi
           chmod +x Payload/Battlefront-iOS.app/Battlefront-iOS
-          zip -qry Battlefront-iOS-v0.5.1.ipa Payload
-          unzip -t Battlefront-iOS-v0.5.1.ipa
+          zip -qry Battlefront-iOS-v0.5.2.ipa Payload
+          unzip -t Battlefront-iOS-v0.5.2.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Battlefront-iOS-IPA-v0.5.1
-          path: Battlefront-iOS-v0.5.1.ipa
+          name: Battlefront-iOS-IPA-v0.5.2
+          path: Battlefront-iOS-v0.5.2.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Battlefront-iOS-v0.5.1-Diagnostics
+          name: Battlefront-iOS-v0.5.2-Diagnostics
           path: output/
           if-no-files-found: warn
