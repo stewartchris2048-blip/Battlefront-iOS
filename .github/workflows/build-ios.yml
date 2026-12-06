@@ -1,4 +1,4 @@
-name: Build Battlefront iOS v0.3.0
+name: Build Battlefront iOS v0.4.0
 
 on:
   workflow_dispatch:
@@ -29,7 +29,7 @@ jobs:
         run: |
           mkdir -p output
           {
-            echo 'Battlefront-iOS v0.3.0: engine and native Metal 3D scene test'
+            echo 'Battlefront-iOS v0.4.0: engine, Metal scene and local BF1 ISO importer'
             echo 'No original game data required or packaged.'
             git rev-parse HEAD
             uname -a
@@ -186,6 +186,7 @@ jobs:
 
           [dependencies]
           render = { path = "../render" }
+          mungefs = { path = "../mungefs" }
           EOF
           cat > engine/crates/ios_boot/src/lib.rs <<'EOF'
           use std::{ffi::CStr, fs::OpenOptions, io::Write, os::raw::{c_char, c_int}, panic};
@@ -226,13 +227,90 @@ jobs:
                   }
               }
           }
+          // Import only from a user-supplied local disc; no network or ROM packaging.
+          use std::{fs::{self, File}, io::{self, BufReader, Read, Seek, SeekFrom}, path::{Path, PathBuf}};
+          fn disc_import(image: &Path, dest: &Path, extract: bool, free: u64) -> Result<String, String> {
+              let file = File::open(image).map_err(|e| format!("Open ISO: {e}"))?;
+              let len = file.metadata().map_err(|e| e.to_string())?.len();
+              if len < 17 * 2048 || len % 2048 != 0 { return Err("Expected an uncompressed 2048-byte-sector PS2 ISO".into()); }
+              let disc = mungefs::iso::Iso::open(BufReader::new(file)).map_err(|e| format!("ISO9660: {e}"))?;
+              let mut source = File::open(image).map_err(|e| e.to_string())?;
+              let cnf = disc.files.iter().find(|f| f.path.eq_ignore_ascii_case("SYSTEM.CNF")).ok_or("Missing SYSTEM.CNF")?;
+              if cnf.size == 0 || cnf.size > 65536 || u64::from(cnf.lba)*2048+u64::from(cnf.size)>len { return Err("Invalid SYSTEM.CNF extent".into()); }
+              let mut config = vec![0; cnf.size as usize];
+              source.seek(SeekFrom::Start(u64::from(cnf.lba)*2048)).and_then(|_| source.read_exact(&mut config)).map_err(|e| e.to_string())?;
+              let config = String::from_utf8_lossy(&config).to_ascii_uppercase();
+              let boot = config.lines().find_map(|l| { let (k,v)=l.split_once('=')?; (k.trim()=="BOOT2").then_some(v.trim()) }).ok_or("Missing PS2 BOOT2 entry")?;
+              if !boot.contains("SLUS_208.98") { return Err(format!("This build supports Battlefront 1 (USA, SLUS-20898) only. Disc BOOT2: {boot}")); }
+              if !disc.files.iter().any(|f| f.path.eq_ignore_ascii_case("SLUS_208.98")) { return Err("Battlefront 1 boot executable is missing".into()); }
+              let mut selected = Vec::new();
+              let mut seen = std::collections::HashSet::new();
+              let mut total = 0u64;
+              let mut lvl_count = 0usize;
+              let mut listing = String::new();
+              for f in &disc.files {
+                  let p = f.path.to_ascii_uppercase();
+                  let data = p.starts_with("DATA/_LVL_PS2/") && !p.starts_with("DATA/_LVL_PS2/MOVIES/");
+                  if !data && p != "SLUS_208.98" && p != "SWBFRONT.ELF" && p != "SYSTEM.CNF" { continue; }
+                  if p.split('/').any(|c| c.is_empty() || c=="." || c==".." || !c.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))) { return Err(format!("Unsafe or unsupported disc path: {p}")); }
+                  if !seen.insert(p.clone()) { return Err(format!("Duplicate disc path: {p}")); }
+                  let offset = u64::from(f.lba)*2048;
+                  let size = u64::from(f.size);
+                  if offset+size>len { return Err(format!("Truncated disc file: {p}")); }
+                  total = total.checked_add(size).ok_or("Invalid total size")?;
+                  if data && p.ends_with(".LVL") { lvl_count+=1; }
+                  listing.push_str(&format!("{size}\t{p}\n"));
+                  selected.push((p,offset,size));
+              }
+              if lvl_count==0 || !seen.contains("DATA/_LVL_PS2/MISSION.LVL") { return Err("Missing Battlefront LVL data or MISSION.LVL".into()); }
+              let summary = format!("Battlefront (2004) USA · SLUS-20898\n{} disc files, {} selected, {} LVL containers\nExtraction size: {:.2} GiB (movies excluded)",disc.files.len(),selected.len(),lvl_count,total as f64/1073741824.0);
+              let parent=dest.parent().ok_or("Missing asset directory")?;
+              fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+              fs::write(parent.join("bf1-disc-index.tsv"),format!("bytes\tpath\n{listing}")).map_err(|e| e.to_string())?;
+              if !extract { return Ok(summary); }
+              if dest.exists() { return Err("Assets/BF1-PS2 already exists. Keep it or move it elsewhere in Files before importing again.".into()); }
+              if free < total.saturating_add(256*1024*1024) { return Err(format!("Not enough free space. Need at least {:.2} GiB plus available ISO storage.",(total+256*1024*1024) as f64/1073741824.0)); }
+              let stamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+              let stage=parent.join(format!(".bf1-import-{stamp}"));
+              fs::create_dir(&stage).map_err(|e| e.to_string())?;
+              let result=(|| -> Result<(),String> {
+                  for (p,offset,size) in &selected {
+                      let out=stage.join(p);
+                      fs::create_dir_all(out.parent().ok_or("Invalid output path")?).map_err(|e| e.to_string())?;
+                      source.seek(SeekFrom::Start(*offset)).map_err(|e| e.to_string())?;
+                      let mut dst=fs::OpenOptions::new().write(true).create_new(true).open(&out).map_err(|e| format!("{p}: {e}"))?;
+                      let mut reader=(&mut source).take(*size);
+                      let written=io::copy(&mut reader,&mut dst).map_err(|e| format!("{p}: {e}"))?;
+                      if written!=*size { return Err(format!("Short read: {p}")); }
+                  }
+                  fs::write(stage.join("IMPORT-COMPLETE.txt"),&summary).map_err(|e| e.to_string())?;
+                  if dest.exists() { return Err("Destination already exists".into()); }
+                  fs::rename(&stage,dest).map_err(|e| e.to_string())?;
+                  Ok(())
+              })();
+              if let Err(e)=result { let _=fs::remove_dir_all(&stage); return Err(e); }
+              Ok(format!("{summary}\nExtraction complete: Assets/BF1-PS2\nRaw data only; map baking is not implemented yet."))
+          }
+          #[no_mangle]
+          pub extern "C" fn openbf_import_disc(image: *const c_char, dest: *const c_char, report: *const c_char, extract: c_int, free: u64) -> c_int {
+              if image.is_null() || dest.is_null() || report.is_null() { return 2; }
+              let paths=unsafe { [CStr::from_ptr(image),CStr::from_ptr(dest),CStr::from_ptr(report)] };
+              let paths=paths.iter().map(|p| p.to_str().map(PathBuf::from)).collect::<Result<Vec<_>,_>>();
+              let Ok(paths)=paths else { return 2; };
+              let result=panic::catch_unwind(|| disc_import(&paths[0],&paths[1],extract!=0,free));
+              let (code,text)=match result { Ok(Ok(s))=>(0,s),Ok(Err(e))=>(1,e),Err(_)=>(3,"ISO reader panicked".into()) };
+              if fs::write(&paths[2],text).is_err() { return 4; }
+              code
+          }
           EOF
           cat > ios-probe/main.m <<'EOF'
           #import <UIKit/UIKit.h>
           #import <Metal/Metal.h>
           #import <MetalKit/MetalKit.h>
 
+          #import <stdint.h>
           extern int openbf_renderer_probe(const char *path);
+          extern int openbf_import_disc(const char *, const char *, const char *, int, uint64_t);
           static NSString *LogPath;
           static void Log(NSString *text) {
               NSLog(@"%@", text);
@@ -255,7 +333,7 @@ jobs:
                   NSLog(@"Cannot create Logs: %@", error); return NO;
               }
               LogPath = [[logs URLByAppendingPathComponent:@"startup.log"] path];
-              [@"Battlefront-iOS v0.3.0\n" writeToFile:LogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              [@"Battlefront-iOS v0.4.0\n" writeToFile:LogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
               BOOL ok = YES;
               for (NSString *name in @[@"ISOs", @"Assets", @"Saves", @"Mods", @"Textures", @"Settings"]) {
                   error = nil;
@@ -264,8 +342,8 @@ jobs:
                       Log([NSString stringWithFormat:@"Storage error %@: %@",name,error]); ok = NO;
                   }
               }
-              [@"Battlefront-iOS development build. No ISO is needed for this version.\n"
-                @"ISOs and other folders are reserved for future builds. Drag to orbit; pinch to zoom. This is a procedural Metal test, not a Battlefront map.\n"
+              [@"Battlefront-iOS v0.4.0. Copy your original Battlefront (2004) USA PS2 ISO into ISOs.\n"
+                @"Open the app and tap IMPORT ISO. This version extracts raw assets only; map conversion is not implemented. Drag to orbit; pinch to zoom.\n"
                writeToURL:[docs URLByAppendingPathComponent:@"README.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
               Log(ok ? @"Storage initialized" : @"Storage partially initialized");
               return ok;
@@ -324,6 +402,8 @@ jobs:
           @property(nonatomic,strong) UILabel *rustStatus;
           @property(nonatomic,strong) UILabel *stats;
           @property(nonatomic,strong) UIButton *testButton;
+          @property(nonatomic,strong) UIButton *importButton;
+          @property(nonatomic) BOOL importing;
           @property(nonatomic,strong) UISegmentedControl *resolution;
           @property(nonatomic,strong) UISegmentedControl *frameCap;
           @property(nonatomic) BOOL firstFrameSubmitted;
@@ -420,13 +500,17 @@ jobs:
                   [self.metalView addGestureRecognizer:pan]; [self.metalView addGestureRecognizer:pinch];
                   Log([NSString stringWithFormat:@"Metal device: %@",device.name]);
               } else { self.status.text=@"Metal scene: FAIL · check Logs"; Log(@"Metal scene initialization failed"); }
-              UILabel *title=[self label:@"BATTLEFRONT / iOS   v0.3.0" size:15];
+              UILabel *title=[self label:@"BATTLEFRONT / iOS   v0.4.0" size:15];
               UILabel *sub=[self label:storage?@"3D TEST RANGE • STORAGE READY":@"3D TEST RANGE • CHECK STORAGE" size:10];
               sub.textColor=[UIColor colorWithRed:.61 green:.82 blue:.89 alpha:1];
               UIStackView *info=[[UIStackView alloc] initWithArrangedSubviews:@[title,sub,self.status,self.stats,self.rustStatus]];
               info.axis=UILayoutConstraintAxisVertical; info.spacing=3; info.layoutMargins=UIEdgeInsetsMake(8,10,8,10); info.layoutMarginsRelativeArrangement=YES;
               info.backgroundColor=[UIColor colorWithWhite:.045 alpha:.86]; info.layer.cornerRadius=10; info.translatesAutoresizingMaskIntoConstraints=NO;
               [self.view addSubview:info];
+              self.importButton=[self button:@"IMPORT ISO" action:@selector(selectISO)];
+              self.importButton.translatesAutoresizingMaskIntoConstraints=NO;
+              self.importButton.enabled=storage;
+              [self.view addSubview:self.importButton];
               self.resolution=[self segments:@[@"50%",@"75%",@"100%"] selected:1 action:@selector(changeSettings)];
               self.frameCap=[self segments:@[@"30 FPS",@"60 FPS"] selected:0 action:@selector(changeSettings)];
               self.testButton=[self button:@"TEST OPENBF" action:@selector(runRust)];
@@ -439,7 +523,9 @@ jobs:
               UILayoutGuide *safe=self.view.safeAreaLayoutGuide;
               [NSLayoutConstraint activateConstraints:@[
                   [info.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:10], [info.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
-                  [info.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-10],
+                  [info.trailingAnchor constraintLessThanOrEqualToAnchor:self.importButton.leadingAnchor constant:-8],
+                  [self.importButton.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+                  [self.importButton.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10],
                   [controls.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor], [controls.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8],
                   [controls.leadingAnchor constraintGreaterThanOrEqualToAnchor:safe.leadingAnchor constant:8], [controls.trailingAnchor constraintLessThanOrEqualToAnchor:safe.trailingAnchor constant:-8]]];
               self.resolution.enabled=(self.metalView!=nil); self.frameCap.enabled=(self.metalView!=nil);
@@ -467,13 +553,72 @@ jobs:
           }
           - (void)pinch:(UIPinchGestureRecognizer *)g { if(g.scale>0) self.distance=fminf(38,fmaxf(5,self.distance/g.scale)); g.scale=1; }
           - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other { return YES; }
+          - (NSURL *)documentsURL {
+              return [[NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+          }
+          - (void)showImportMessage:(NSString *)title detail:(NSString *)detail {
+              UIAlertController *a=[UIAlertController alertControllerWithTitle:title message:detail preferredStyle:UIAlertControllerStyleAlert];
+              [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+              [self presentViewController:a animated:YES completion:nil];
+          }
+          - (void)selectISO {
+              if (self.importing) return;
+              NSURL *folder=[[self documentsURL] URLByAppendingPathComponent:@"ISOs" isDirectory:YES];
+              NSError *error=nil;
+              NSArray<NSURL *> *all=[NSFileManager.defaultManager contentsOfDirectoryAtURL:folder includingPropertiesForKeys:@[NSURLIsRegularFileKey] options:NSDirectoryEnumerationSkipsHiddenFiles error:&error];
+              if (!all) { [self showImportMessage:@"Cannot open ISOs" detail:error.localizedDescription]; return; }
+              NSMutableArray<NSURL *> *files=[NSMutableArray array];
+              for (NSURL *u in all) {
+                  NSNumber *regular=nil;
+                  [u getResourceValue:&regular forKey:NSURLIsRegularFileKey error:nil];
+                  if (regular.boolValue && [u.pathExtension.lowercaseString isEqualToString:@"iso"]) [files addObject:u];
+              }
+              if (!files.count) { [self showImportMessage:@"No ISO found" detail:@"Copy your own Battlefront (2004) USA PS2 .iso into Files > On My iPhone > Battlefront-iOS > ISOs. Then tap IMPORT ISO again. No renaming needed."]; return; }
+              UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Select Battlefront 1 ISO" message:@"The disc stays on your phone. Scan first, then confirm extraction." preferredStyle:UIAlertControllerStyleActionSheet];
+              for (NSURL *u in files) [a addAction:[UIAlertAction actionWithTitle:u.lastPathComponent style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self runImport:u extract:NO]; }]];
+              [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+              a.popoverPresentationController.sourceView=self.importButton;
+              a.popoverPresentationController.sourceRect=self.importButton.bounds;
+              [self presentViewController:a animated:YES completion:nil];
+          }
+          - (void)runImport:(NSURL *)image extract:(BOOL)extract {
+              if (self.importing) return;
+              self.importing=YES; self.importButton.enabled=NO;
+              self.testButton.enabled=NO; self.metalView.paused=YES;
+              [self.importButton setTitle:extract?@"EXTRACTING…":@"SCANNING…" forState:UIControlStateNormal];
+              NSURL *docs=[self documentsURL];
+              NSURL *dest=[docs URLByAppendingPathComponent:@"Assets/BF1-PS2" isDirectory:YES];
+              NSURL *report=[docs URLByAppendingPathComponent:@"Logs/iso-import.txt"];
+              [NSFileManager.defaultManager removeItemAtURL:report error:nil];
+              NSDictionary *fs=[NSFileManager.defaultManager attributesOfFileSystemForPath:docs.path error:nil];
+              uint64_t free=[fs[NSFileSystemFreeSize] unsignedLongLongValue];
+              [UIApplication sharedApplication].idleTimerDisabled=YES;
+              dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
+                  int result=openbf_import_disc(image.fileSystemRepresentation,dest.fileSystemRepresentation,report.fileSystemRepresentation,extract?1:0,free);
+                  NSString *detail=[NSString stringWithContentsOfURL:report encoding:NSUTF8StringEncoding error:nil];
+                  if (!detail.length) detail=[NSString stringWithFormat:@"Importer returned %d; no report available.",result];
+                  Log([NSString stringWithFormat:@"ISO %@ (%d): %@",extract?@"extract":@"scan",result,detail]);
+                  dispatch_async(dispatch_get_main_queue(),^{
+                      self.importing=NO; self.importButton.enabled=YES; self.testButton.enabled=YES;
+                      [self.importButton setTitle:@"IMPORT ISO" forState:UIControlStateNormal];
+                      [UIApplication sharedApplication].idleTimerDisabled=NO;
+                      self.metalView.paused=NO; self.sampleStart=CACurrentMediaTime(); self.completedFrames=0;
+                      if (result!=0 || extract) { [self showImportMessage:result==0?@"Raw assets imported":@"ISO import failed" detail:detail]; return; }
+                      UIAlertController *a=[UIAlertController alertControllerWithTitle:@"Battlefront 1 detected" message:[detail stringByAppendingString:@"\n\nKeep the app open during extraction. Original ISO is not modified."] preferredStyle:UIAlertControllerStyleAlert];
+                      [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+                      [a addAction:[UIAlertAction actionWithTitle:@"Extract assets" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action){ [self runImport:image extract:YES]; }]];
+                      [self presentViewController:a animated:YES completion:nil];
+                  });
+              });
+          }
           - (void)runRust {
+              if (self.importing) return;
               if (!LogPath) { self.rustStatus.text=@"OpenBF: storage unavailable"; return; }
-              self.testButton.enabled=NO; self.rustStatus.text=@"OpenBF: testing…";
+              self.testButton.enabled=NO; self.importButton.enabled=NO; self.rustStatus.text=@"OpenBF: testing…";
               NSString *path=[LogPath copy];
               dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{
                   int result=openbf_renderer_probe(path.UTF8String);
-                  dispatch_async(dispatch_get_main_queue(),^{ self.rustStatus.text=result==0?@"OpenBF headless: PASS":[NSString stringWithFormat:@"OpenBF: FAIL (%d)",result]; self.testButton.enabled=YES; });
+                  dispatch_async(dispatch_get_main_queue(),^{ self.rustStatus.text=result==0?@"OpenBF headless: PASS":[NSString stringWithFormat:@"OpenBF: FAIL (%d)",result]; self.testButton.enabled=YES; self.importButton.enabled=(LogPath!=nil); });
               });
           }
           - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size { }
@@ -597,7 +742,7 @@ jobs:
           info = dict(CFBundleExecutable='Battlefront-iOS', CFBundleIdentifier='com.openbf.battlefrontios',
                       CFBundleName='Battlefront-iOS', CFBundleDisplayName='Battlefront-iOS',
                       CFBundlePackageType='APPL', CFBundleInfoDictionaryVersion='6.0',
-                      CFBundleVersion='30', CFBundleShortVersionString='0.3.0', MinimumOSVersion='15.0',
+                      CFBundleVersion='40', CFBundleShortVersionString='0.4.0', MinimumOSVersion='15.0',
                       LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2], CFBundleSupportedPlatforms=['iPhoneOS'],
                       UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
                       UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -615,20 +760,20 @@ jobs:
           test -s Payload/Battlefront-iOS.app/scene.metal
           if [[ -f LICENSE ]]; then cp LICENSE Payload/Battlefront-iOS.app/LICENSE-OpenBF.txt; fi
           chmod +x Payload/Battlefront-iOS.app/Battlefront-iOS
-          zip -qry Battlefront-iOS-v0.3.0.ipa Payload
-          unzip -t Battlefront-iOS-v0.3.0.ipa
+          zip -qry Battlefront-iOS-v0.4.0.ipa Payload
+          unzip -t Battlefront-iOS-v0.4.0.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Battlefront-iOS-IPA-v0.3.0
-          path: Battlefront-iOS-v0.3.0.ipa
+          name: Battlefront-iOS-IPA-v0.4.0
+          path: Battlefront-iOS-v0.4.0.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Battlefront-iOS-v0.3.0-Diagnostics
+          name: Battlefront-iOS-v0.4.0-Diagnostics
           path: output/
           if-no-files-found: warn
