@@ -1,4 +1,4 @@
-name: Build Battlefront iOS v0.5.0
+name: Build Battlefront iOS v0.5.1
 
 on:
   workflow_dispatch:
@@ -29,7 +29,7 @@ jobs:
         run: |
           mkdir -p output
           {
-            echo 'Battlefront-iOS v0.5.0: engine, Metal scene, BF1 ISO importer and BES1 static geometry preview'
+            echo 'Battlefront-iOS v0.5.1: engine, Metal scene, BF1 ISO importer and BES1 static geometry preview'
             echo 'No original game data required or packaged.'
             git rev-parse HEAD
             uname -a
@@ -318,13 +318,22 @@ jobs:
                   }
               }
               found.sort();
-              if found.len()!=1 {return Err(format!("Expected one BES1.LVL under Assets/BF1-PS2; found {}. Import BF1 or check the extracted files.",found.len()));}
-              let map=&found[0];
+              // The loading-screen LVL can share the world's basename. Never choose by size alone.
+              let mut inventory=String::from("BES1.LVL candidate files:\n");
+              for path in &found {
+                  let size=fs::metadata(path).map(|m|m.len()).unwrap_or(0);
+                  inventory.push_str(&format!("{} bytes: {}\n",size,path.strip_prefix(&lvl).unwrap_or(path).display()));
+              }
+              fs::write(report,&inventory).map_err(|e|e.to_string())?;
+              let expected=lvl.join("BES/BES1.LVL");
+              let map=found.iter().find(|p| **p==expected).ok_or_else(||format!("Missing world container BES/BES1.LVL. Found {} same-name files; see candidate inventory above.",found.len()))?;
+              inventory.push_str(&format!("Selected world container: {}\n",map.display()));
+              fs::write(report,&inventory).map_err(|e|e.to_string())?;
               let mut models=HashMap::<String,Model>::new();
               let mut classes=HashMap::<String,EntityClass>::new();
               let mut geoms=HashMap::<String,String>::new();
               let mut worlds=Vec::<World>::new();
-              let mut notes=String::new();
+              let mut notes=inventory;
               let mut failures=0usize;
               // Common is optional, and the map's own definitions take precedence.
               let mut inputs=Vec::new();
@@ -460,7 +469,7 @@ jobs:
                   NSLog(@"Cannot create Logs: %@", error); return NO;
               }
               LogPath = [[logs URLByAppendingPathComponent:@"startup.log"] path];
-              [@"Battlefront-iOS v0.5.0\n" writeToFile:LogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+              [@"Battlefront-iOS v0.5.1\n" writeToFile:LogPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
               BOOL ok = YES;
               for (NSString *name in @[@"ISOs", @"Assets", @"Saves", @"Mods", @"Textures", @"Settings"]) {
                   error = nil;
@@ -469,7 +478,7 @@ jobs:
                       Log([NSString stringWithFormat:@"Storage error %@: %@",name,error]); ok = NO;
                   }
               }
-              [@"Battlefront-iOS v0.5.0. Copy your original Battlefront (2004) USA PS2 ISO into ISOs.\n"
+              [@"Battlefront-iOS v0.5.1. Copy your original Battlefront (2004) USA PS2 ISO into ISOs.\n"
                 @"Open the app and tap IMPORT ISO. Then tap LOAD BESPIN to decode the imported static geometry. Drag to orbit; pinch to zoom.\n"
                writeToURL:[docs URLByAppendingPathComponent:@"README.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
               Log(ok ? @"Storage initialized" : @"Storage partially initialized");
@@ -633,7 +642,7 @@ jobs:
                   [self.metalView addGestureRecognizer:pan]; [self.metalView addGestureRecognizer:pinch];
                   Log([NSString stringWithFormat:@"Metal device: %@",device.name]);
               } else { self.status.text=@"Metal scene: FAIL · check Logs"; Log(@"Metal scene initialization failed"); }
-              UILabel *title=[self label:@"BATTLEFRONT / iOS   v0.5.0" size:15];
+              UILabel *title=[self label:@"BATTLEFRONT / iOS   v0.5.1" size:15];
               UILabel *sub=[self label:storage?@"3D TEST RANGE • STORAGE READY":@"3D TEST RANGE • CHECK STORAGE" size:10];
               sub.textColor=[UIColor colorWithRed:.61 green:.82 blue:.89 alpha:1];
               UIStackView *info=[[UIStackView alloc] initWithArrangedSubviews:@[title,sub,self.status,self.stats,self.rustStatus]];
@@ -937,7 +946,7 @@ jobs:
           info = dict(CFBundleExecutable='Battlefront-iOS', CFBundleIdentifier='com.openbf.battlefrontios',
                       CFBundleName='Battlefront-iOS', CFBundleDisplayName='Battlefront-iOS',
                       CFBundlePackageType='APPL', CFBundleInfoDictionaryVersion='6.0',
-                      CFBundleVersion='50', CFBundleShortVersionString='0.5.0', MinimumOSVersion='15.0',
+                      CFBundleVersion='51', CFBundleShortVersionString='0.5.1', MinimumOSVersion='15.0',
                       LSRequiresIPhoneOS=True, UIDeviceFamily=[1,2], CFBundleSupportedPlatforms=['iPhoneOS'],
                       UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
                       UISupportedInterfaceOrientations=['UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],
@@ -955,20 +964,20 @@ jobs:
           test -s Payload/Battlefront-iOS.app/scene.metal
           if [[ -f LICENSE ]]; then cp LICENSE Payload/Battlefront-iOS.app/LICENSE-OpenBF.txt; fi
           chmod +x Payload/Battlefront-iOS.app/Battlefront-iOS
-          zip -qry Battlefront-iOS-v0.5.0.ipa Payload
-          unzip -t Battlefront-iOS-v0.5.0.ipa
+          zip -qry Battlefront-iOS-v0.5.1.ipa Payload
+          unzip -t Battlefront-iOS-v0.5.1.ipa
 
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Battlefront-iOS-IPA-v0.5.0
-          path: Battlefront-iOS-v0.5.0.ipa
+          name: Battlefront-iOS-IPA-v0.5.1
+          path: Battlefront-iOS-v0.5.1.ipa
           if-no-files-found: error
 
       - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: Battlefront-iOS-v0.5.0-Diagnostics
+          name: Battlefront-iOS-v0.5.1-Diagnostics
           path: output/
           if-no-files-found: warn
